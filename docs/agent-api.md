@@ -4,15 +4,16 @@ An AI agent (for example Claude Code on the player's PC) can play DELTARUNE from
 reads the game state as JSON and sends input such as "hold right for 30 frames, then press confirm". Version 1
 covers the **overworld and dialogue**. In a battle the agent can only see `"battle": true`.
 
-> **Status: tried in the game, in `mode=solo` only.** In chapter 5 (Linux, under Proton) an agent connected, read
-> the state and played: the file select, loading a save, walking, talking to a save point, the Dark World menu
-> and one of its pages, a save point's menu up to the question whether to overwrite a file. `room`, player 1 in
-> `players_pos`, `nearby`, `dialogue`, `interact`, `menuno` and `save_menu` matched the screen. Not tried in the
-> game yet: an agent in an online game, a chapter change with an agent connected, a choice box (`choice`),
-> players 2 and 3 in `players_pos`, and saving itself (`save_menu` after a file was written). The names of the
-> game's objects and variables for those were looked up in the game, not seen working. The network side
-> (protocol, input queue, timing) is tested without the game, on Linux under Wine and on Windows
-> (`native/test_agent.py`).
+> **Status: tried in the game, in `mode=solo` and online on one PC.** In chapter 5 (Linux, under Proton) an agent
+> connected, read the state and played: the file select, loading a save, walking, talking to a save point, the Dark
+> World menu and one of its pages, a save point's menu up to the question whether to overwrite a file. `room`, player
+> 1 in `players_pos`, `nearby`, `dialogue`, `interact`, `menuno` and `save_menu` matched the screen. Online
+> (2026-11-26, a host and a client on one PC, an agent connected to each) the agents sent both players' input from
+> loading a save to the end of the first battle, and the games stayed in sync. Not tried in the game yet: an agent in
+> a game between two PCs, a chapter change with an agent connected, a choice box (`choice`), players 2 and 3 in
+> `players_pos`, and saving itself (`save_menu` after a file was written). The names of the game's objects and
+> variables for those were looked up in the game, not seen working. The network side (protocol, input queue, timing)
+> is tested without the game, on Linux under Wine and on Windows (`native/test_agent.py`).
 
 ## Turning it on
 

@@ -197,7 +197,8 @@ bullets) or a tester can get through battles. It works in every mode but `off`; 
   after the waiting screen, before anything can hurt: `dronline_step` reads `drnet_session()` as soon as
   `dronline_wait` reports everybody there), and a client's own `immortal=` is only logged in `drnet.log`. The
   hooks only read shared state, so the lockstep and the desync check are unchanged.
-- **Not tried in the game yet.**
+- **In the game:** in a session of three copies on one PC, immortal SOUL was on in all three and the frame-300
+  hashes matched (2026-11-28). Not checked in a battle yet.
 
 `native/test_drnet.c` checks the DLL alone: host and client exchange pseudo-random input and events under
 Wine, optionally with test latency, and print running checksums of everything they received; they must match.
@@ -346,7 +347,8 @@ every state hash (room, instance count, summed x and y, plot), so the first diff
 game state as JSON and send input for the local player. The protocol, the keys of the state and the security
 notes are in [agent-api.md](agent-api.md); `tools/agent_client.py` is a client for the command line and a module,
 and `tools/deepseek_player.py` lets a DeepSeek model play toward a goal given in words.
-**In the game** it has been tried in chapter 5 in `mode=solo` only; not yet online or across a chapter change
+**In the game** it has been tried in chapter 5 in `mode=solo` and in an online session on one PC, with an agent on
+the host and one on the client; not yet between two PCs or across a chapter change
 (the status at the top of agent-api.md says what was seen).
 
 - **The DLL holds the protocol.** `drnet.dll` listens on 127.0.0.1 only, on a TCP socket of its own (the lockstep

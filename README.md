@@ -4,13 +4,15 @@ Online multiplayer for DELTARUNE, built on top of the [Local Multiplayer mod](ht
 Every player runs the game on their own PC, and the games stay in sync by exchanging only controller input each frame.
 
 > **Status:** Chapter 5 runs in lockstep between two PCs over the internet (a Windows host and a Linux client under
-> Proton, about 14 ms ping): over 5 minutes on the file menu without a desync, and when one player quits, the other
-> game shows it within 50 ms. Not tested yet: battles, a chapter change, and people actually playing.
-> With `agent=<port>` a program on the same PC, such as an AI agent, can read the game state as JSON and send
-> input ([docs/agent-api.md](docs/agent-api.md)); its network side is tested without the game, and in the game it
-> has been tried in `mode=solo` only (not yet online or across a chapter change). `tools/deepseek_player.py` lets
-> a DeepSeek model play through it toward a goal given in words (with your own API key; tried in the game in solo,
-> see its section there).
+> Proton, about 14 ms ping). Two people have played it that way through the first battle of the Dark World without a
+> desync (2026-11-23), and when one player quits, the other game shows it within 50 ms. On one PC, a host and a client
+> have played that battle to its end on a newer build, again without a desync (2026-11-26). Not tested yet: a longer
+> session, a chapter change, and three players on separate PCs. With `agent=<port>` a program on the same PC, such as
+> an AI agent, can read the game state as JSON and send input ([docs/agent-api.md](docs/agent-api.md)); its network
+> side is tested without the game. In the game it has been tried in `mode=solo` and in an online session on one PC,
+> with an agent on the host and one on the client (not yet between two PCs or across a chapter change).
+> `tools/deepseek_player.py` lets a DeepSeek model play through it toward a goal given in words (with your own API
+> key; tried in the game in solo, see its section there).
 
 > **Vibecoded:** this project is made with AI (Claude): code, analysis and documentation.
 
@@ -28,7 +30,8 @@ Every player runs the game on their own PC, and the games stay in sync by exchan
 - **Waiting screen.** Until everybody is connected, the game is paused and shows "Waiting for the Other Player" in
   the game's own font, with your role, the address, the time left (it gives up after 2 minutes) and, on the host,
   why a player was turned away. Hold Esc to quit. Who hosts is set in each player's `dronline.ini` (`mode=host` or
-  `mode=client` with `host=<address>`). Not yet tried in the game.
+  `mode=client` with `host=<address>`). Tried with two and three copies of the game on one Windows PC, not yet
+  between two PCs.
 
 ### Roadmap
 
@@ -97,7 +100,8 @@ works and how to test determinism.
 
 For tests, `immortal=1` in `dronline.ini` keeps the party alive in battles: damage does not lower HP and there is
 no game over (story battles meant to be lost still end as written). Online the host's setting applies to everyone.
-The status line shows `IMMORTAL SOUL` while it is on. Not tried in the game yet.
+The status line shows `IMMORTAL SOUL` while it is on. In a session of three copies on one PC it was on in all
+three and the games stayed in sync; it has not been checked in a battle yet.
 
 ## Requirements
 
