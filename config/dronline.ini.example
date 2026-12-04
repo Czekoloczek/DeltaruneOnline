@@ -48,7 +48,7 @@ debug=0
 ; (host/client/solo) Agent API: with a port here, a program on this PC (an AI agent, tools/agent_client.py) connects
 ; to 127.0.0.1:<port>, reads the game state as JSON and sends input for the local player (docs/agent-api.md).
 ; 0 or no key = off. Never reachable from the network, but any program on this PC can connect, so leave it off
-; unless you use it. Tried in the game in mode=solo only, not yet online.
+; unless you use it. Tried in the game in mode=solo and online on one PC, not yet between two PCs.
 ;agent=8765
 ; (host/client) 1 (default): an arrow at the edge of your screen points to every other player whose character is out
 ; of your view, in the overworld. 0 = no arrows.

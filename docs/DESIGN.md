@@ -49,7 +49,9 @@ Each frame *F*, a machine sends its bits for frame *F + D* and waits until it ha
 for frame *F*. Waiting has to block inside the frame, which GameMaker's asynchronous networking cannot do, so
 the native DLL `native/drnet.c` (Windows build, also under Proton) handles UDP, resends and the blocking wait.
 A network thread receives packets the moment they arrive, so the ping is measured exactly and the host relays
-input without waiting for its own next frame. Star topology: clients talk only to the host, which relays
+input without waiting for its own next frame. Nothing polls: the network thread sleeps until a packet arrives
+(`WSAEventSelect`) or a delayed test packet is due, and a game waiting in `drnet_exchange` sleeps until input
+arrives or its 16 ms resend is due. Star topology: clients talk only to the host, which relays
 everyone's input, so only the host needs an open UDP port (default 7845). Every packet carries the sender's
 last 16 frames, so a lost packet is covered by the next one. During the handshake (`HELLO` / `WELCOME` / `REJECT`, protocol 5),
 `drnet.dll` hashes the running chapter's `data.win` (from `-game <path>` or next to `drnet.dll`) with SHA-256 —
@@ -102,6 +104,23 @@ input newer than their goodbye counts as back. Older input that arrives after th
 reordered) does not. With 3 players, a client gets the other client's input only through the host, so once the host
 said goodbye, a client counts any missing input as "left". A crash or a killed process sends nothing, so the 10 s
 timeout remains for those.
+
+**Leaving before everybody is there** (issue #58). With 3 players the host welcomes nobody until both clients have
+said `HELLO`, so a client can leave while the host still waits for the other one. If the host went on counting it, it
+would welcome the last player into a session that waits for the input of a player who is gone, and the host and that
+player would stop after the 10 s timeout with "connection lost". So when a client that is not connected yet closes
+(the same `drnet_bye` and `drnet_stop` calls as above), it sends `LEAVE` instead of a goodbye, three times, and the
+host stops counting it. A client that is killed or crashes sends nothing, so the host also stops counting a client it
+has not heard `HELLO` from for 2 s (clients repeat it every 200 ms until they are welcomed). Either way the waiting
+screen's count (`drnet_lobby`) drops with it, and a client that was only slow counts again with its next `HELLO`. A
+`HELLO` sent before the `LEAVE` but arriving after it (reordered, or held in the test lag queue) would count a player
+who is gone, so for 2 s after a `LEAVE` the host ignores `HELLO` from that address, also when the `LEAVE` overtook all
+of them; a game that starts again gets a new port. A client sends `LEAVE` only once it has said `HELLO`, so the Game
+End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. With 2
+players this cannot happen, since the host connects the moment its only client says `HELLO`. Protocol-5 builds from
+before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol change. What remains is a
+client that crashes in the 2 s before the last player arrives, and a `HELLO` from before a `LEAVE` that arrives more
+than 2 s late.
 
 `delay=<frames>` in `dronline.ini` fixes *D* instead; with a fixed 0 the game waits out the network every
 frame and slows down above roughly 30 ms ping.
@@ -178,13 +197,28 @@ bullets) or a tester can get through battles. It works in every mode but `off`; 
   after the waiting screen, before anything can hurt: `dronline_step` reads `drnet_session()` as soon as
   `dronline_wait` reports everybody there), and a client's own `immortal=` is only logged in `drnet.log`. The
   hooks only read shared state, so the lockstep and the desync check are unchanged.
-- **Not tried in the game yet.**
+- **In the game:** in a session of three copies on one PC, immortal SOUL was on in all three and the frame-300
+  hashes matched (2026-11-28). Not checked in a battle yet.
 
 `native/test_drnet.c` checks the DLL alone: host and client exchange pseudo-random input and events under
 Wine, optionally with test latency, and print running checksums of everything they received; they must match.
 Results: no latency → delay 0, 33 ms frames; 30 ms each way → ping 61 ms, delay 1, 33 ms frames; 60 ms each
 way → ping 121 ms, delay 2, 33 ms frames; 30 ms each way with a fixed delay 0 → 36 ms frames (the slowdown the
 automatic delay avoids). Checksums identical in every run.
+
+CPU (2026-11-28, `test_drnet` host and client under Wine 9.0, 30 fps, no game): until then the network thread woke
+every 1 ms and a waiting `drnet_exchange` every 2 ms. That cost the host 5 %, the client 6 % and wineserver 16 % of a
+core, so about a quarter of a core for two copies doing nothing; under Wine and Proton every wake is a wineserver
+call. Sleeping until a packet comes (above) brought it to 1.2 %, 1.3 % and 1.8 % (40 ms test latency: 1.8 %, 2.4 %,
+3.3 %), with the same checksums and the same ping (0.6–1.2 ms on one machine, run-to-run noise either way). It is
+a lead for the stutter at about 23 fps with Ctrl held on a fully loaded PC under Proton (two-PC test, 2026-11-23),
+not yet proven to be its cause.
+
+In the game (one Windows PC, two copies at the file menu, 2026-11-28, per thread over 8 s): one copy offline uses
+98 % of a core, nearly all on the main thread, so the game's own frame pacing keeps a core busy whatever drnet does.
+Online the client used 98 % (main) and 101 % (now): it never waits in `drnet_exchange` (`wait 0.0` in `drnet.log`),
+because the host's input is always there first. The host waits 5–24 ms a frame for the client, and that wait now
+sleeps: host 69 % → 42 % (main thread 61 % → 34 %). drnet's own threads used 1 % or less before and 0 % now.
 
 Session start: all machines must start from the same files (save, `dr.ini`, key config) and the same seed.
 For now copy the host's save folder to the clients by hand; sending it automatically is planned. Two files in that
@@ -235,7 +269,10 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
 - `sh native/test_handshake.sh`: checks that peers with matching `-game` files connect with identical checksums,
   while mismatched `data.win` hashes (with both SHA-256 prefixes) and mismatched player counts are refused promptly
   without aborting the host or waiting compatible peers, and a missing `data.win` (even on both sides) fails on
-  start (Wine on Linux, native on Windows).
+  start (Wine on Linux, native on Windows). With 3 players, player 2 leaves the lobby before player 3 arrives: with
+  `LEAVE`, with `LEAVE` and 300 ms test latency (so its last `HELLO`s reach the host after the `LEAVE`), and killed
+  without a word (`test_drnet … lobby` / `lobby-crash`). The host's count of players (`drnet_lobby`) must drop back,
+  the host must wait for a new player 2 instead of starting with player 3 alone, and all three must end in sync.
 - `python3 native/test_agent.py [solo] [long] [online]`: the Agent API of the DLL, with `test_agent.exe` standing
   in for the game (see "Agent API" below). About a minute; CI runs it on Linux under Wine and on Windows.
   `tests/test_agent_client.py`, among the unit tests, covers `tools/agent_client.py` without a game or a network
@@ -310,7 +347,8 @@ every state hash (room, instance count, summed x and y, plot), so the first diff
 game state as JSON and send input for the local player. The protocol, the keys of the state and the security
 notes are in [agent-api.md](agent-api.md); `tools/agent_client.py` is a client for the command line and a module,
 and `tools/deepseek_player.py` lets a DeepSeek model play toward a goal given in words.
-**In the game** it has been tried in chapter 5 in `mode=solo` only; not yet online or across a chapter change
+**In the game** it has been tried in chapter 5 in `mode=solo` and in an online session on one PC, with an agent on
+the host and one on the client; not yet between two PCs or across a chapter change
 (the status at the top of agent-api.md says what was seen).
 
 - **The DLL holds the protocol.** `drnet.dll` listens on 127.0.0.1 only, on a TCP socket of its own (the lockstep
