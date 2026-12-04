@@ -491,31 +491,87 @@ invisible `gamescope --backend headless` instances and prints both `drnet.log` f
 waiting screen; since then a game that waits for the others logs "frozen at frame 1" and "connected at frame 1
 after N frames frozen, immortal SOUL off".)
 
-## Own camera and arrows
+## Players off screen: arrows, leash and own camera
 
-The faint SOULs of the other players are done (see "Own SOUL" above). The own camera and the arrows are
-drawing-only changes too, so they must never change game state or consume the shared RNG:
+The shared camera follows Kris (player 1), as in the game, and game logic reads it (`camerax()`/`cameray()` in about
+345 Step, Alarm and Create events and 38 scripts of Chapter 5), so it must be identical on every machine. The Local
+Multiplayer mod lets players 2 and 3 walk their party member anywhere, also off the screen, where nobody sees it, not
+even its own player. There are three answers, and each can be turned on or off:
 
-- **Own camera** (a draft, `camera=own`, default `shared`; it replaces the split screen planned before): online
-  every player has a screen of their own, so instead of splitting one screen, each machine shows the view around
-  its own character once that character leaves the shared view, and glides back when it returns. Game logic
-  keeps the one shared camera: `camerax()`/`cameray()` are read in about 345 Step, Alarm and Create events and
-  38 scripts of Chapter 5, so the camera they read must be identical everywhere. The own view therefore exists
-  only while the game draws: obj_time's Pre-Draw moves the view (the game itself moves the view in Pre-Draw for
-  its sun shadows), and obj_time's Post-Draw puts the shared position back before the next Step. There is still
-  one view, so every Draw event runs once per frame as before. A second view (a real split screen) would run
-  every Draw event twice per frame: about 400 of Chapter 5's 979 Draw events change variables (animation
-  counters run twice as fast) and some call `random()`, so all machines would have to split in the same frame.
-  **The risk**: Draw events between Pre-Draw and Post-Draw read the own camera. About 30 of Chapter 5's Draw
-  events store something computed from the camera, and 4 of them move an instance. Where such a value feeds the
-  game logic, the machines go out of sync: each of them must be checked and, where needed, rewritten by the
-  patcher to read the shared camera (`global.dro_cam_sx`/`dro_cam_sy` while the view is moved). A desync shows in
-  the status line and `tools/diff_state.py` names the object. **Not tested in the game yet.** obj_time has no
-  Pre-Draw in Chapter 5; the importer creates it (checked in a build).
-- **Arrows** (`arrows=1`, the default): in the overworld an arrow at the edge of the screen points to every other
-  player whose character is out of the view that is drawn. Player 1 is Kris (`obj_mainchara`); in the Local
-  Multiplayer mod players 2 and 3 steer the party member (`obj_caterpillarchara`) whose `controls` is 1 or 2. The
-  arrows are drawn in obj_time's Draw GUI and only read instances. Not tested in the game yet.
+- **Arrows** (`arrows=1`, the default; drawing only): in the overworld an arrow at the edge of the screen points to
+  every player whose character is out of the view that is drawn, your own included: that one is labelled YOU, the
+  others P1 to P3. Player 1 is Kris (`obj_mainchara`); players 2 and 3 steer the party member
+  (`obj_caterpillarchara`) whose `controls` is 1 or 2. Drawn in obj_time's Draw GUI in the game's font with an
+  outline; they only read instances and put the draw settings back. Tried with two copies on one PC: player 2
+  walked off the screen, the host showed P2 and the client YOU, without a desync.
+- **Leash** (`leash=1`, off by default; game logic): a step that takes player 2's or 3's character further past an
+  edge of the shared view is taken back, on that axis only (steps back in are free), and a character that the view
+  left behind (fully out of view for 30 frames, because Kris walked on) is put where it would stand when following
+  Kris: Kris's position minus its `halign`/`valign`, as the mod's own follow code does. It runs once per frame at
+  the start of obj_time's Begin Step (`dronline_leash` in `dronline_step`, after this frame's input is in place),
+  only while the players walk freely (no battle, menu, textbox or cutscene) and only for a character that is shown.
+  It reads only the shared camera, positions, the room and two globals, so it changes positions the same way on
+  every machine. The host decides: `leash` goes into the session flags (bit 1, next to the immortal SOUL in bit 0)
+  that `WELCOME` carries, so drnet.dll needs no change, and the `data.win` check makes sure every machine runs the
+  same code. Taking a step back returns the character to a place it stood one frame earlier, so it cannot end up in
+  a wall. While a player pushes against the edge, the character is drawn up to one step past it. Tried with two
+  copies on one PC: player 2 stopped at the left edge of the view, and when Kris walked away it came back next to
+  him after a second; no desync.
+- **Own camera** (`camera=own`, default `shared`; drawing only): in the overworld, once the own character gets
+  closer than 40 px to an edge of the shared view, each machine moves its view just as far as it must to keep the
+  character that far inside (so it follows smoothly and never jumps), within the room and within the camera clamper
+  the character stands in, as the game does for Kris; it glides back when the character returns. With the leash on
+  it stays shared, since every character stays on the shared screen then. The own
+  view exists only while the game draws: obj_time's Pre-Draw moves the view (`dronline_cam_begin`; the game itself
+  moves the view in Pre-Draw for its sun shadows, and obj_time has no Pre-Draw in Chapter 5, so the importer
+  creates one) and obj_time's Post-Draw puts the shared position back (`dronline_cam_end`, also called defensively
+  at the start of the next Begin Step). A camera that follows an instance (the game sets one with
+  `camera_set_view_target` in its dash and platforming sections) is moved by the engine itself, maybe after
+  Pre-Draw, so the own view stays shared while one is set. So it does while the own character is hidden: in climbing
+  sections the mod hides the party members and gives the players other objects to steer. There is still one view, so every Draw event runs once
+  per frame. (A real
+  split screen would run every Draw event twice per frame: about 400 of Chapter 5's 979 Draw events change
+  variables and some call `random()`.)
+
+  **The risk** is the drawing code itself: every Draw Begin, Draw and Draw End event, the other objects' Pre-Draw
+  and Post-Draw events, and the user events and scripts they run read the own view, and some of them store what
+  they compute into the game state. `patcher/camera_scan.py` finds those at build time (its docstring has the
+  rules; `tools/scan_camera_draw.py` prints its findings for your own decompiled chapter) and the patcher acts on
+  each. It also reads the Create events of instances that drawing code creates (and their parents'), and the user
+  events it runs, also through `with (obj_x)` blocks, since they all run right there, inside that drawing code; what
+  it finds there counts for the object whose drawing code ran them, also when they are reached through the scripts
+  that drawing code calls, and the Destroy and Clean Up events of instances it destroys. A method (a function kept
+  in a variable) that drawing code calls and whose body reads the camera is not followed: it lists the object, and
+  so does a user event run on an instance it can't name. A
+  script that answers under a camera condition ("is this on screen?") counts as a camera read, a with-block over
+  a camera expression counts as a camera condition, and collision events count as logic.
+  - a value stored straight from a camera read into a global, or into a variable that some logic reads (the
+    object's own events outside drawing, its parents' and children's, the scripts they call, or any `obj.var`), is
+    computed from the shared camera: the line's right-hand side becomes `dro_cam_o(dro_cam_s() ? (...) : 0)`,
+    where `dro_cam_s()` puts the shared position back for that expression and `dro_cam_o()` the own view again;
+  - a value that only drawing code reads (also one that the object's logic always sets itself before reading it),
+    one that stays inside its object (followed through the object's logic, it reaches no position, global, other
+    instance, new or destroyed instance, random number, sound, data structure or camera move), and code under a
+    condition that holds only while a menu, textbox or battle is on (when the own camera is off anyway) stay as
+    they are;
+  - everything else (positions, new instances, random numbers, camera moves, stores inside `with` blocks, values
+    that went through local variables or scripts first, state changed under a camera condition) puts the object on
+    a list, and while one of those objects exists the own camera stays on the shared view (`dro_cam_unsafe()`,
+    generated per build). If the analysis itself fails, the build still works and the own camera never moves.
+
+  For Chapter 5 (1.05 with Local Multiplayer v19) that is 101 lines computed from the shared camera and 109
+  objects that keep the own camera off. An object whose drawing code creates one of those is listed too, since the
+  list is checked once per frame, in Pre-Draw. In 58 of the 152 Dark World rooms (15 of the 36 garden rooms) no such
+  object is placed or created at room start; many others hold one from the start, for example the culling manager
+  that every culled object creates. One created later (a talk bubble, say) turns the own camera off while it
+  exists. The
+  analysis reads the decompiler's output line by line and is deliberately cautious, but it is an analysis, not a
+  proof: a desync shows in the status line, and `tools/diff_state.py` names the object. The price of the fixed
+  lines is visual: where drawing code also uses such a value, players 2 and 3 with the own view moved see that
+  part where the shared view would show it: the party's HP panel that stays up after an overworld hit (in a room
+  with overworld bullets such as the scissor flowers it can stay until the menu is opened), the Dark World menu
+  panels sliding out for 2 to 3 frames after the menu closes, and a textbox frame left for a few frames after a
+  dialogue.
 
 ## Virtual audio clock
 

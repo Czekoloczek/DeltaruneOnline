@@ -21,6 +21,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import camera_scan  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MODULE = os.path.join(REPO, "gml", "scr_dronline.gml")
@@ -533,6 +536,14 @@ def patch(a, work):
         srcs[name] = src
         texts[name] = new
         calls += n
+    # own camera: drawing code that would carry the own view into the game state reads the shared camera, or keeps
+    # the own camera off while its object exists (patcher/camera_scan.py)
+    try:
+        cam_gml, cam_note, _ = camera_scan.camera_rules(
+            texts, camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv")))
+    except Exception as e:  # the analysis must never break a build: without it the own camera simply stays off
+        cam_gml = camera_scan.UNSAFE_ALWAYS
+        cam_note = "analysis failed (%s: %s), so camera=own keeps the shared view everywhere" % (type(e).__name__, e)
     heart_gml, heart_note = heart_hooks(texts)
     camera_hooks(texts)
     immortal_gml, immortal_note = immortal_hooks(texts)
@@ -543,12 +554,13 @@ def patch(a, work):
             files += 1
     end_src = open(os.path.join(code_dir, HOOK_END + ".gml"), encoding="utf-8").read() if HOOK_END in names else ""
     open(os.path.join(imp_dir, HOOK_END + ".gml"), "w", encoding="utf-8").write("dronline_shutdown();\n" + rewrite(end_src)[0])
-    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml
+    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml + cam_gml
     open(os.path.join(imp_dir, MODULE_NAME + ".gml"), "w", encoding="utf-8").write(module)
     print(f"    {calls} calls in {files} code entries, + obj_time hooks, + {MODULE_NAME}")
     print(f"    own SOUL hooks: {heart_note}")
     print(f"    immortal SOUL hooks: {immortal_note}")
     print(f"    other players' SOULs drawn faint: {soul_note}")
+    print(f"    own camera: {cam_note}")
 
     print("3/4 compiling")
     out = run_utmt(a.utmt, a.data, [os.path.join(HERE, "utmt", "add_extension.csx"), os.path.join(HERE, "utmt", "import_code.csx")],
