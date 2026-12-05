@@ -157,6 +157,7 @@ function dronline_init()
     global.dro_obj_purple = asset_get_index("obj_purplecontrols");
     global.dro_obj_kris = asset_get_index("obj_mainchara");
     global.dro_obj_cater = asset_get_index("obj_caterpillarchara");
+    global.dro_obj_wall = asset_get_index("obj_solidblock");
     global.dro_obj_clamper = asset_get_index("obj_camera_clamper");
     global.dro_cam_moved = false;
     global.dro_cam_pending = false;
@@ -734,10 +735,20 @@ function dronline_leash()
             var shown = visible && image_alpha != 0 && !(variable_instance_exists(id, "fun") && fun);
             if (walking && shown && dro_leash_room == room && vw > 0 && vh > 0)
             {
-                // a step outwards past an edge is taken back, on that axis only; steps back in are free
-                if ((bbox_left < vx && x < dro_leash_x) || (bbox_right > vx + vw && x > dro_leash_x))
+                // a step outwards past an edge is taken back, on that axis only; steps back in are free. One axis
+                // back and the other not is a place where the character never stood: it is kept only if no wall is
+                // there, otherwise the whole step is taken back.
+                var bx = (bbox_left < vx && x < dro_leash_x) || (bbox_right > vx + vw && x > dro_leash_x);
+                var by = (bbox_top < vy && y < dro_leash_y) || (bbox_bottom > vy + vh && y > dro_leash_y);
+                if (bx != by && global.dro_obj_wall >= 0
+                    && place_meeting(bx ? dro_leash_x : x, by ? dro_leash_y : y, global.dro_obj_wall))
+                {
+                    bx = true;
+                    by = true;
+                }
+                if (bx)
                     x = dro_leash_x;
-                if ((bbox_top < vy && y < dro_leash_y) || (bbox_bottom > vy + vh && y > dro_leash_y))
+                if (by)
                     y = dro_leash_y;
                 // left behind by the view: after a second fully out of it, next to Kris
                 if (bbox_right < vx || bbox_left > vx + vw || bbox_bottom < vy || bbox_top > vy + vh)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """List the drawing code that would make the machines differ with camera=own, and what the patcher does with it.
 
-Usage: python3 tools/scan_camera_draw.py <folder with decompiled .gml files> [--all] [--objects]
+Usage: python3 tools/scan_camera_draw.py <folder with decompiled .gml files> [--all] [--objects] [--partial]
 Run the patcher with --keep to get the folder (work/code; it also holds _object_parents.tsv, which this reads for
 inheritance). The script only reads that folder and prints entry names, line numbers and lines, so its output stays
 on your PC like the folder itself: don't paste it into issues.
@@ -12,7 +12,12 @@ one the patcher makes (patcher/camera_scan.py, decide()):
   unsafe    the object keeps the own camera off while it exists (also a line that would be fixed but can't be
             rewritten, for example two statements on one line)
   harmless  only drawing code (or the object's own logic, which changes nothing outside it) reads the value
+One line can have more than one decision (a value that gets fixed and a call on the same line that is unsafe): the
+summary counts the lines of each decision on their own.
 --all also shows the harmless lines; --objects prints one line per object that keeps the own camera off.
+Like the patcher, it needs a readable _object_parents.tsv: without one the patcher keeps the own camera off for the
+whole build, so this stops. --partial analyses such a folder anyway, without (or with half) the inheritance; that
+output is not the patcher's decision.
 The analysis itself is patcher/camera_scan.py (its docstring explains the rules).
 """
 import os
@@ -28,7 +33,17 @@ def main():
         sys.exit(__doc__)
     folder = args[0]
     texts = cs.load_folder(folder)
-    parents = cs.read_parents(os.path.join(folder, "_object_parents.tsv"))
+    path = os.path.join(folder, "_object_parents.tsv")
+    partial = None
+    try:
+        parents = cs.read_parents(path, strict=True)     # what the patcher requires
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        if "--partial" not in sys.argv:
+            sys.exit("%s: %s\nWithout the object parents the patcher keeps the own camera off for the whole build. "
+                     "Export the code again with patcher/utmt/export_code.csx (the patcher's --keep does), or add "
+                     "--partial for an analysis without them." % (type(e).__name__, e))
+        partial = "%s: %s" % (type(e).__name__, e)
+        parents = cs.read_parents(path)
     report, _, _ = cs.analyze(texts, parents)
     fixes, unsafe = cs.decide(report, texts)
     show_all = "--all" in sys.argv
@@ -42,18 +57,19 @@ def main():
                 decision = "fix"
             else:
                 decision = "unsafe"
-            counts[decision].add((entry, n))
+            counts[decision].add((entry or label, n))
             if decision != "harmless" or show_all:
                 rows.append("   %-8s %-6s %4d  [%s%s]  %s" % (decision, kind, n, what, " via " + via if via else "",
                                                              s.strip()[:140]))
         if rows:
             print("== " + label)
             print("\n".join(rows))
-    print("\n%d events with hits: %d lines fixed, %d unsafe, %d harmless; %d objects keep the own camera off"
-          % (len(report), len(counts["fix"]), len(counts["unsafe"] - counts["fix"]), len(counts["harmless"]),
-             len(unsafe)))
-    if not parents:
-        print("(no _object_parents.tsv in the folder: inheritance not taken into account)")
+    print("\n%d events with hits: %d lines fixed, %d with an unsafe hit, %d with a harmless one; %d objects keep the "
+          "own camera off" % (len(report), len(counts["fix"]), len(counts["unsafe"]), len(counts["harmless"]),
+                              len(unsafe)))
+    if partial:
+        print("PARTIAL ANALYSIS (%s): inheritance not (fully) taken into account, so this is not the patcher's "
+              "decision. The patcher would keep the own camera off for the whole build." % partial)
     if "--objects" in sys.argv:
         for obj in sorted(unsafe):
             print("%-45s %d: %s" % (obj, len(unsafe[obj]), unsafe[obj][0]))

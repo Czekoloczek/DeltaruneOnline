@@ -23,10 +23,18 @@ children, so the logic of the parent, its ancestors and its descendants can read
 drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is
 what Pre-Draw checks: the user events it runs (also through with (obj_x)), the Destroy and Clean Up events of the
 instances it destroys, the Create events of the instances it creates (and their parents'), a parent's event through
-event_inherited(), and so on from each of those. A name read as receiver.name counts only where the receiver can be
-the object (its family, other, a variable or an array element). A script that returns a value computed from such a
-variable carries it to its caller (scripts run in the caller's scope); a method (a function kept in a variable) that
-mentions it counts as one that does.
+event_inherited(), and so on from each of those. What runs for the instances of an object runs for its children's
+too, each in its own version of the event. The object of a new instance is read from its argument (create_targets),
+also through scripts that pass their own parameter on, which are resolved where they are called. An instance the
+analysis can't name (a variable, other) could be any object, so its events can't be looked up: that puts the object
+on the list. A name read as receiver.name counts only where the receiver can be the object (its family, other, a
+variable or an array element). A script that returns a value computed from such a variable carries it to its caller
+(scripts run in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that
+does. A script that returns what a state-changing call gives (return instance_create(...)) changes state.
+
+Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
+are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
+draws sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing).
 
 camera_rules() then decides, per line and per object (decide(), which tools/scan_camera_draw.py prints too):
 
@@ -98,16 +106,21 @@ ESCAPE = re.compile(
     r"|^\s*[A-Za-z_]\w*(?:\s*\[[^;]*?\])?\.\w+(?:\s*\[[^;]*?\])?\s*(?:=|\+=|-=|\*=|/=|%%=|\|=|&=|\^=)(?!=)"
     r"|(?:\+\+|--)\s*(?:global\.|[A-Za-z_]\w*\.)|(?:global\.\w+|[A-Za-z_]\w*\.\w+)\s*(?:\+\+|--)"
     % "|".join(sorted(POSITION)), re.M)
-# conditions that hold only while the own camera is off (it moves only while the players walk freely: no menu,
-# textbox, cutscene or battle): an open Dark World menu, global.interact other than 0, a battle
-MENU_COND = re.compile(
-    r"\bglobal\.menuno\s*(?:==\s*[1-9]\d*\b|>=\s*[1-9]\b|>\s*0\b)"
-    r"|\bglobal\.interact\s*==\s*(?P<interact>[1-9]\d*)\b"
-    r"|\bglobal\.fighting\s*(?:==\s*1\b|!=\s*0\b)|^\s*global\.fighting\s*$"
+# checks that hold only while the own camera is off (it moves only while the players walk freely: no menu, textbox,
+# cutscene or battle): an open Dark World menu, global.interact other than 0, a battle. menu_guard() accepts a
+# condition that is one of these on its own or joined to others by && only.
+MENU_TERM = re.compile(
+    r"global\.menuno\s*(?:==\s*[1-9]\d*|>=\s*[1-9]\d*|>\s*\d+)"
+    r"|global\.interact\s*==\s*(?P<interact>[1-9]\d*)"
+    r"|global\.fighting(?:\s*(?:==\s*(?:1|true)|!=\s*(?:0|false)))?"
 )
-# global.interact values that drawing code sets itself (filled by analyze()): a condition on one of them may hold
-# in a later Draw event of the same frame, after obj_time's Pre-Draw moved the view
-DRAW_INTERACT = set()
+# what drawing code sets itself (filled by analyze()): drawing code runs after obj_time's Pre-Draw moved the view, so
+# a check on a value it sets may hold in a later Draw event of the same frame while the own view is on. interact:
+# the values it gives global.interact (None for one that is not a constant); menuno, fighting: whether it can give
+# global.menuno a value above 0, or global.fighting one other than 0
+DRAW_SETS = {"interact": set(), "menuno": False, "fighting": False}
+MENU_SET = re.compile(r"\bglobal\.(interact|menuno|fighting)\s*(\+\+|--|\?\?=|[-+*/%|&^]=|=(?!=))\s*([^;\n]*)"
+                      r"|(?:\+\+|--)\s*global\.(interact|menuno|fighting)\b")
 # what each object's drawing code creates, and the parents (filled by analyze(), used by decide())
 LAST_CREATES = {}
 LAST_PARENTS = {}
@@ -131,6 +144,104 @@ def call_args(expr):
             i += 1
         out.append((m.group(1), expr[start:i]))
     return out
+
+
+def split_top(text, sep=","):
+    """The parts of `text` between top-level `sep` characters (outside parentheses, brackets and braces)."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def unwrap(expr):
+    """The expression without parentheses around the whole of it: ((a == 1)) -> a == 1, but (a) == (b) stays."""
+    e = expr.strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        for k, c in enumerate(e):
+            depth += (c == "(") - (c == ")")
+            if depth == 0 and k < len(e) - 1:
+                return e
+        e = e[1:-1].strip()
+    return e
+
+
+def top_level_and(cond):
+    """The parts of a condition joined by && (or `and`) at its top level; None when anything else joins parts there
+    (||, or, ^^, xor, ?:), since then no single part has to hold."""
+    c = unwrap(cond)
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(c):
+        ch = c[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            if c.startswith("&&", i):
+                parts.append(c[start:i])
+                i += 2
+                start = i
+                continue
+            if c.startswith("||", i) or c.startswith("^^", i) or ch == "?":
+                return None
+            w = re.match(r"(and|or|xor)\b", c[i:]) if i == 0 or not (c[i - 1].isalnum() or c[i - 1] == "_") \
+                else None
+            if w:
+                if w.group(1) != "and":
+                    return None
+                parts.append(c[start:i])
+                i += 3
+                start = i
+                continue
+        i += 1
+    parts.append(c[start:])
+    return [p.strip() for p in parts]
+
+
+def menu_guard(cond):
+    """True when a condition holds only while the own camera is off: one of its parts joined by && is a MENU_TERM
+    (nothing negates or compares it further), for a value that no drawing code sets (DRAW_SETS)."""
+    for part in top_level_and(cond) or ():
+        m = MENU_TERM.fullmatch(unwrap(part))
+        if not m:
+            continue
+        if m.group(0).startswith("global.menuno") and DRAW_SETS["menuno"]:
+            continue
+        if m.group(0).startswith("global.fighting") and DRAW_SETS["fighting"]:
+            continue
+        if m.group("interact") and ({m.group("interact"), None} & DRAW_SETS["interact"]):
+            continue
+        return True
+    return False
+
+
+def note_menu_sets(text):
+    """Adds to DRAW_SETS what this code, which runs while the game draws, sets; True when that added anything."""
+    before = (set(DRAW_SETS["interact"]), DRAW_SETS["menuno"], DRAW_SETS["fighting"])
+    for m in MENU_SET.finditer(strip_strings(text)):
+        name = m.group(1) or m.group(4)
+        value = m.group(3).strip() if m.group(2) == "=" else None
+        const = None
+        if value is not None and re.fullmatch(r"-?\d+", value):
+            const = int(value)
+        elif value in ("true", "false"):
+            const = int(value == "true")
+        if name == "interact":
+            DRAW_SETS["interact"].add(None if const is None else str(const))
+        elif name == "menuno":
+            DRAW_SETS["menuno"] |= const is None or const > 0
+        else:
+            DRAW_SETS["fighting"] |= const != 0
+    return before != (DRAW_SETS["interact"], DRAW_SETS["menuno"], DRAW_SETS["fighting"])
 
 
 def strip_strings(text):
@@ -371,7 +482,10 @@ class Body:
             if CAM_WRITE.search(s) or any(self.fn(c, "writes") for c in names):
                 self.writes = True
                 via = next((c for c in names if self.fn(c, "writes")), "")
-                self.hits.append(("write", n, "camera", s, via, False))
+                # following variables (var_escapes), a camera move counts where it uses one or runs under a
+                # condition on one: it moves the shared camera, which every machine reads
+                if not self.var_mode or under or self.is_cam(s, tainted):
+                    self.hits.append(("write", n, "camera", s, via, False))
             if in_menu:
                 self.menu_lines.add(n)
             m = CONTROL.match(s)
@@ -381,10 +495,8 @@ class Body:
                 ctl.append((ind, cam))
                 if s.startswith("with") and not re.match(r"^\s*(?:self|id)\s*$", cond):
                     withs.append(ind)
-                mc = MENU_COND.search(cond)
-                if mc and not (mc.group("interact") and mc.group("interact") in DRAW_INTERACT) \
-                        and not s.startswith(("else if", "with", "while", "for", "repeat")) \
-                        and not re.search(r"\|\||\bor\b|!(?!=)|\bnot\b", cond):
+                # only an if whose whole condition guarantees the menu (not else if, a loop or a with-block)
+                if s.startswith("if") and menu_guard(cond):
                     menu.append(ind)
                 if self.effect_calls(cond):
                     self.effects = True
@@ -403,6 +515,9 @@ class Body:
                     rest = True
                     self.hits.append(("branch", n, "exit", s, "", False))
                 if s.startswith("return"):
+                    # return instance_create(px, 0, obj_x): the script changes state with what its caller passes
+                    if self.effect_calls(s[6:]):
+                        self.effects = True
                     self.calls(n, s, s[6:], tainted, under)
                 continue
             if literal and (ind > literal[1] or s in ("{", "[")):
@@ -573,8 +688,8 @@ def var_escapes(seeds, bodies, info, dotted, grown=None, scripts=None):
     """True when an instance variable in `seeds` (holding a value computed from the camera) can reach state outside
     its object through `bodies` (all events of the object's family and the scripts they call, which run in the
     object's scope): a position, a global, another instance, a new or destroyed instance, random numbers, a sound, a
-    data structure, a camera move, or a call that changes state with it. Variables assigned from it are followed,
-    and so are the values of scripts that return it (`scripts`, see returning_scripts)."""
+    data structure, a camera move that uses it, or a call that changes state with it. Variables assigned from it are
+    followed, and so are the values of scripts that return it (`scripts`, see returning_scripts)."""
     names = set(seeds)
     for _ in range(20):
         if names & dotted:
@@ -585,7 +700,7 @@ def var_escapes(seeds, bodies, info, dotted, grown=None, scripts=None):
         for lines in bodies:
             b = Body(lines, (), info, source=rx, returning=returning).scan()
             for kind, n, target, s, via, direct in b.hits:
-                if kind == "write" or target == "exit":
+                if target == "exit":
                     continue
                 base = _base(target)
                 if target.startswith(("global.", "call ")) or target in ("create", "destroy", "random", "camera") \
@@ -608,13 +723,9 @@ def analyze(texts, parents=None):
     children = defaultdict(set)
     for c, p in parents.items():
         children[p].add(c)
-    DRAW_INTERACT.clear()
-    for entry, text in texts.items():
-        m = OBJ_EVENT.match(entry)
-        if m and m.group("ev").startswith("Draw_"):
-            DRAW_INTERACT.update(re.findall(r"\bglobal\.interact\s*=\s*(\d+)\s*;", strip_strings(text)))
+    DRAW_SETS["interact"] = set()
+    DRAW_SETS["menuno"] = DRAW_SETS["fighting"] = False
     funcs = split_functions(texts)
-    info = script_info(funcs)
     calls = {name: set(CALL.findall(strip_strings("\n".join(lines)))) & set(funcs)
              for name, (_, _, lines) in funcs.items()}
     words = {name: set(WORD.findall(strip_strings("\n".join(lines)))) for name, (_, _, lines) in funcs.items()}
@@ -630,6 +741,21 @@ def analyze(texts, parents=None):
                 seen.add(f)
                 todo.extend(calls[f])
         return seen
+
+    info = script_info(funcs)
+    methods = method_bodies(texts)
+    # scripts that make an instance of an object their caller passes (the game's instance_create is one): the
+    # argument positions, so that a call names the object
+    wrappers = {f: set() for f in funcs}
+    for _ in range(50):
+        grew = False
+        for f, (_, params, lines) in funcs.items():
+            for r in create_targets("\n".join(lines), params, wrappers):
+                if isinstance(r, int) and r not in wrappers[f]:
+                    wrappers[f].add(r)
+                    grew = True
+        if not grew:
+            break
 
     obj_entries = defaultdict(list)   # object -> all its code entries
     for entry in texts:
@@ -654,23 +780,32 @@ def analyze(texts, parents=None):
                 logic[obj].update(words[f])
             if ESCAPE.search(t) or ANY_EFFECT.search(t) or any(func_escapes[f] for f in fs):
                 escapes[obj] = True
-    events = []                  # (label, entry, owner: whose variables the code writes, trigger: whose presence)
-    unknown_targets = defaultdict(list)   # drawing object -> where it runs a user event of an unknown instance
-    LAST_CREATES.clear()
     LAST_PARENTS.clear()
     LAST_PARENTS.update(parents)
     reach_cache = {}
 
-    def reach_of(entry):
-        """The code that runs with this entry, as one text: its lines outside menu-only regions (the own camera is
-        off while they run) and the scripts those lines call."""
+    def reach_parts(entry):
+        """The code that runs with this entry: its lines outside menu-only regions (the own camera is off while they
+        run), and the scripts those lines call."""
         if entry not in reach_cache:
             lines = texts[entry].split("\n")
             menu_lines = Body(lines, (), info).scan().menu_lines
             live = "\n".join(strip_strings(l) for k, l in enumerate(lines, 1) if k not in menu_lines)
-            reach_cache[entry] = "\n".join([live] + ["\n".join(strip_strings(l) for l in funcs[f][2])
-                                                    for f in sorted(closure(set(CALL.findall(live)) & set(funcs)))])
+            reach_cache[entry] = (live, sorted(closure(set(CALL.findall(live)) & set(funcs))))
         return reach_cache[entry]
+
+    def reach_of(entry):
+        live, fs = reach_parts(entry)
+        return "\n".join([live] + ["\n".join(strip_strings(l) for l in funcs[f][2]) for f in fs])
+
+    def made_by(entry):
+        """The objects whose instances the entry's code makes (create_targets), "?" for one it can't name: an object
+        that a script's parameter names is decided where the script is called."""
+        live, fs = reach_parts(entry)
+        out = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
+        for f in fs:
+            out |= {r for r in create_targets("\n".join(funcs[f][2]), funcs[f][1], wrappers) if not isinstance(r, int)}
+        return out
 
     def chain_of(o):
         out = []
@@ -683,49 +818,96 @@ def analyze(texts, parents=None):
         """The entry that runs event `ev` for an instance of o: its own, or the nearest ancestor's."""
         return next((e for e in ("gml_Object_%s_%s" % (c, ev) for c in chain_of(o)) if e in texts), None)
 
-    for entry in sorted(texts):
-        m = OBJ_EVENT.match(entry)
-        if not m or m.group("ev") not in DRAW_EVENTS:
-            continue
-        obj = m.group("obj")
-        if obj == "obj_time" and m.group("ev") == "Draw_77":
-            continue    # the patcher puts dronline_cam_end() first in it, so the rest runs with the shared view
-        events.append((entry, entry, obj, obj))
-        # what this drawing code runs right away, inside it, and so on: user events (also through with (obj_x)),
-        # the Destroy and Clean Up events of instances it destroys, the Create events of instances it creates (and
-        # their parents'), and a parent's event through event_inherited(). What they find counts for this object,
-        # whose presence is checked in Pre-Draw.
-        src = entry[len("gml_Object_"):]
-        made_all = set()
-        todo, seen = [(entry, obj)], {(entry, obj)}
-
-        def add(e, how, owner):
-            if e and (e, owner) not in seen:
-                seen.add((e, owner))
-                events.append(("%s (%s %s)" % (e, how, src), e, owner, obj))
-                todo.append((e, owner))
+    def below(o):
+        """o and its descendants: what runs for the instances of o (with (o), instance_destroy(o), or the code's own
+        instance, which can be a child) runs for its children's instances too, each in its own version."""
+        out, todo = [], [o]
         while todo:
-            cur, owner = todo.pop(0)
-            reach = reach_of(cur)
-            for target, k in sorted(user_events(reach), key=str):
-                if target == "?":
-                    unknown_targets[obj].append("event_user(%s) through with (...) over an instance (%s)" % (k, cur))
-                    continue
-                add(event_entry(target or owner, "Other_%d" % (10 + int(k))), "run from", target or owner)
-            for target in sorted(destroyed_objects(reach), key=str):
-                for ev in ("Destroy_0", "CleanUp_0"):
-                    add(event_entry(target or owner, ev), "destroyed from", target or owner)
-            for made in sorted(created_objects(reach)):
-                made_all.add(made)
-                for c in chain_of(made):
-                    add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
-                        "created from", made)
-            mc = OBJ_EVENT.match(cur)
-            if cur != entry and mc and INHERITED.search(reach):
-                parent = parents.get(mc.group("obj"))
-                if parent:
-                    add(event_entry(parent, mc.group("ev")), "inherited, run from", owner)
-        LAST_CREATES.setdefault(obj, set()).update(made_all)
+            c = todo.pop(0)
+            if c not in out:
+                out.append(c)
+                todo.extend(sorted(children.get(c, ())))
+        return out
+
+    def traverse():
+        """(events, unknown): the Draw-time events and everything they run right away, as (label, entry, owner:
+        whose variables the code writes, trigger: whose presence), and per drawing object the instances it uses
+        that the analysis can't name, as (what, where). Fills LAST_CREATES."""
+        events, unknown = [], defaultdict(list)
+        LAST_CREATES.clear()
+        reach_cache.clear()
+        for entry in sorted(texts):
+            m = OBJ_EVENT.match(entry)
+            if not m or m.group("ev") not in DRAW_EVENTS:
+                continue
+            obj = m.group("obj")
+            if obj == "obj_time" and m.group("ev") == "Draw_77":
+                continue    # the patcher puts dronline_cam_end() first in it, so the rest runs with the shared view
+            events.append((entry, entry, obj, obj))
+            # what this drawing code runs right away, inside it, and so on: user events (also through with (obj_x)),
+            # the Destroy and Clean Up events of instances it destroys, the Create events of instances it creates
+            # (and their parents'), and a parent's event through event_inherited(). What runs for the instances of
+            # an object runs for its children's instances too. What they find counts for this object, whose
+            # presence is checked in Pre-Draw. An instance the analysis can't name (a variable, other) could be any
+            # object, so its events can't be looked up: that puts this object on the list.
+            src = entry[len("gml_Object_"):]
+            made_all = set()
+            todo, seen = [(entry, obj)], {(entry, obj)}
+
+            def add(e, how, owner):
+                if e and (e, owner) not in seen:
+                    seen.add((e, owner))
+                    events.append(("%s (%s %s)" % (e, how, src), e, owner, obj))
+                    todo.append((e, owner))
+            while todo:
+                cur, owner = todo.pop(0)
+                reach = reach_of(cur)
+                for target, k in sorted(user_events(reach), key=str):
+                    if target == "?":
+                        unknown[obj].append(("call event_user", "event_user(%s) of an instance (%s)" % (k, cur)))
+                        continue
+                    for o in below(target or owner):
+                        add(event_entry(o, "Other_%d" % (10 + int(k))), "run from", target or owner)
+                for target in sorted(destroyed_objects(reach), key=str):
+                    if target == "?":
+                        unknown[obj].append(("destroy", "instance_destroy of an instance (%s)" % cur))
+                        continue
+                    for o in below(target or owner):
+                        for ev in ("Destroy_0", "CleanUp_0"):
+                            add(event_entry(o, ev), "destroyed from", target or owner)
+                for made in sorted(made_by(cur)):
+                    if made == "?":
+                        unknown[obj].append(("create", "an instance of an object (%s)" % cur))
+                        continue
+                    made_all.add(made)
+                    for c in chain_of(made):
+                        add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
+                            "created from", made)
+                mc = OBJ_EVENT.match(cur)
+                if cur != entry and mc and INHERITED.search(reach):
+                    parent = parents.get(mc.group("obj"))
+                    if parent:
+                        add(event_entry(parent, mc.group("ev")), "inherited, run from", owner)
+            LAST_CREATES.setdefault(obj, set()).update(made_all)
+        return events, unknown
+
+    # Code that runs while the game draws can set the values that the menu conditions check (DRAW_SETS), and then a
+    # condition on such a value is no guarantee: its lines run, which can reach more code, which can set more. Start
+    # from nothing and repeat until nothing is added. Lines under a condition that still holds only while the own
+    # camera is off don't count: they run only while it is off.
+    for _ in range(20):
+        events, unknown_targets = traverse()
+        grew = False
+        for e in sorted({e for _, e, _, _ in events}):
+            live, fs = reach_parts(e)
+            grew |= note_menu_sets(live)
+            for f in fs:
+                grew |= note_menu_sets("\n".join(funcs[f][2]))
+            for name in set(CALL.findall(live)) - set(funcs):
+                for b in methods.get(name, ()):
+                    grew |= note_menu_sets("\n".join(b))
+        if not grew:
+            break
     objects = set(obj_entries) | set(parents) | set(parents.values())
 
     def dotted_for(fam):
@@ -783,7 +965,6 @@ def analyze(texts, parents=None):
             drawn_cache[key] = ok
         return drawn_cache[key]
 
-    methods = method_bodies(texts)
     method_reads = {}
     for name, bodies in methods.items():
         method_reads[name] = any(Body(b, (), info).scan().reads for b in bodies)
@@ -849,14 +1030,13 @@ def analyze(texts, parents=None):
             hits.append((kind, n, what, s, via, direct))
         out.append((label, entry, obj, hits))
     for obj, why in sorted(unknown_targets.items()):
-        out.append(("(user events of unknown instances run while %s draws)" % obj, "", obj,
-                    [("store", 0, "call event_user", w, "with", False) for w in why]))
+        out.append(("(instances the analysis can't name, used while %s draws)" % obj, "", obj,
+                    [("store", 0, what, w, "", False) for what, w in why]))
     return out, funcs, info
 
 
 DOT_READ = re.compile(r"(?:\b([A-Za-z_]\w*)|\])\s*\.\s*([A-Za-z_]\w*)")
 INHERITED = re.compile(r"\bevent_inherited\s*\(")
-CREATE_CALL = re.compile(r"\binstance_create\w*\s*\(([^;]*)")
 
 
 METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*function\b")
@@ -897,18 +1077,27 @@ def user_events(text):
             withs.pop()
         m = re.match(r"^with\s*\((.*)\)\s*$", s)
         if m:
-            tgt = m.group(1).strip()
-            withs.append((ind, tgt if re.match(r"^obj_\w+$", tgt) else ("" if tgt in ("self", "id") else "?")))
+            t = instance_target(m.group(1))
+            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
             continue
         for k in re.findall(r"\bevent_user\s*\(\s*(\d+)\s*\)", s):
-            tgt = withs[-1][1] if withs else ""
-            out.add((tgt or None, k))
+            out.add((withs[-1][1] if withs else None, k))
     return out
 
 
+def instance_target(expr):
+    """What with (...) or instance_destroy(...) applies to: an object name, None for the instance itself (self, id)
+    and "?" for an instance the code can't name (a variable, other, an expression)."""
+    e = unwrap(expr)
+    if re.fullmatch(r"obj_\w+", e):
+        return e
+    return None if e in ("self", "id", "") else "?"
+
+
 def destroyed_objects(text):
-    """The objects whose instances this code destroys: None for itself (instance_destroy() outside a with-block),
-    the object named in with (obj_x) or in instance_destroy(obj_x)."""
+    """The objects whose instances this code destroys: None for itself (instance_destroy(), also of self or id,
+    outside a with-block), the object named in with (obj_x) or instance_destroy(obj_x), and "?" for an instance
+    the code can't name, whose Destroy event can't be looked up."""
     out, withs = set(), []
     for line in text.split("\n"):
         s = line.strip()
@@ -919,25 +1108,51 @@ def destroyed_objects(text):
             withs.pop()
         m = re.match(r"^with\s*\((.*)\)\s*$", s)
         if m:
-            tgt = m.group(1).strip()
-            withs.append((ind, tgt if re.match(r"^obj_\w+$", tgt) else None))
+            t = instance_target(m.group(1))
+            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
             continue
-        for arg in re.findall(r"\binstance_destroy\s*\(([^)]*)\)", s):
-            arg = arg.strip()
-            if re.match(r"^obj_\w+$", arg):
-                out.add(arg)
-            elif not arg:
-                out.add(withs[-1][1] if withs else None)
+        for name, args in call_args(s):
+            if name == "instance_destroy":
+                tgt = instance_target(split_top(args)[0])
+                out.add(withs[-1][1] if withs and tgt is None else tgt)
     return out
 
 
-def created_objects(text):
-    """The objects that instance_create*() calls in this code make: the last obj_ name among each call's arguments."""
+# where the object is among the arguments: instance_create (a script in the game), instance_create_depth and
+# instance_create_layer (a struct after it sets variables), instance_change
+CREATE_ARG = {"instance_create": 2, "instance_create_depth": 3, "instance_create_layer": 3, "instance_change": 0}
+
+
+def create_targets(text, params=(), wrappers=None):
+    """What the instance_create*() and instance_change() calls in this code make, and the calls to scripts that make
+    an instance of an object passed to them (wrappers: script -> those argument positions, see analyze()): object
+    names, "?" for an object the code can't name, and for an object that one of `params` names, its position (the
+    caller decides it)."""
+    wrappers = wrappers or {}
+    pindex = {}
+    for i, p in enumerate(params):
+        pindex[p] = i
+    for i in range(16):
+        pindex.setdefault("argument%d" % i, i)
+        pindex.setdefault("argument[%d]" % i, i)
     out = set()
-    for m in CREATE_CALL.finditer(text):
-        names = re.findall(r"\b(obj_\w+)\b(?!\s*\.)", m.group(1))
-        if names:
-            out.add(names[-1])
+    for name, args in call_args(strip_strings(text)):
+        positions = set(wrappers.get(name, ()))
+        if name in CREATE_ARG:
+            positions.add(CREATE_ARG[name])
+        if not positions:
+            if name.startswith("instance_create") and name not in wrappers:
+                out.add("?")    # a function the analysis doesn't know
+            continue
+        parts = split_top(args)
+        for k in sorted(positions):
+            a = re.sub(r"\s+", "", unwrap(parts[k])) if k < len(parts) else ""
+            if re.fullmatch(r"obj_\w+", a):
+                out.add(a)
+            elif a in pindex:
+                out.add(pindex[a])
+            else:
+                out.add("?")
     return out
 
 

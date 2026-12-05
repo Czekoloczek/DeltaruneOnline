@@ -429,6 +429,8 @@ def export_check(out):
         sys.stderr.write("".join(l + "\n" for l in out.splitlines() if l.startswith("DECOMPILE_FAIL")))
         raise SystemExit(f"{m.group(2)} of {m.group(1)} code entries could not be decompiled: "
                          "a patched game would read its own keyboard there and go out of sync")
+    # the object parents only serve the own camera's analysis: without them it stays off, and the build goes on
+    sys.stderr.write("".join("warning: " + l + "\n" for l in out.splitlines() if l.startswith("PARENTS_FAIL")))
     return int(m.group(1))
 
 

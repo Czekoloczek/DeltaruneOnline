@@ -26,13 +26,28 @@ await Task.Run(() => Parallel.ForEach(todo, code =>
         Console.WriteLine("DECOMPILE_FAIL " + code.Name.Content + ": " + e.Message.Split('\n')[0]);
     }
 }));
-// object -> parent, for the own camera's analysis of inherited Draw events (patcher/camera_scan.py)
-using (var w = new StreamWriter(Path.Combine(outDir, "_object_parents.tsv")))
+// object -> parent, for the own camera's analysis of inherited Draw events (patcher/camera_scan.py). Only that
+// analysis needs it: if it can't be written, the patcher finds no file and keeps the own camera off, and the build
+// goes on. Written to a temporary name first, so a half-written file is never taken for the whole one.
+string parentsPath = Path.Combine(outDir, "_object_parents.tsv");
+string parentsTmp = parentsPath + ".tmp";
+try
 {
-    foreach (var o in Data.GameObjects)
+    if (File.Exists(parentsPath))
+        File.Delete(parentsPath);
+    using (var w = new StreamWriter(parentsTmp))
     {
-        if (o != null && o.ParentId != null)
-            w.WriteLine(o.Name.Content + "\t" + o.ParentId.Name.Content);
+        foreach (var o in Data.GameObjects)
+        {
+            if (o != null && o.ParentId != null)
+                w.WriteLine(o.Name.Content + "\t" + o.ParentId.Name.Content);
+        }
     }
+    File.Move(parentsTmp, parentsPath);
+}
+catch (Exception e)
+{
+    try { if (File.Exists(parentsTmp)) File.Delete(parentsTmp); } catch (Exception) { }
+    Console.WriteLine("PARENTS_FAIL " + e.Message.Split('\n')[0]);
 }
 Console.WriteLine("EXPORT_OK " + todo.Count + " entries, failed " + failed);
