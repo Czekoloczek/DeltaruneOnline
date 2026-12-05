@@ -169,6 +169,7 @@ function dronline_init()
     global.dro_cam_vy = 0;
     global.dro_cam_sx = 0;
     global.dro_cam_sy = 0;
+    global.dro_cam_depth = 0;
     if (!global.dro_on)
         return;
     if (global.dro_mode == "host" || global.dro_mode == "client")
@@ -809,7 +810,9 @@ function dronline_draw_arrows()
         draw_set_font(fnt);
     draw_set_halign(fa_center);
     draw_set_valign(fa_middle);
-    for (var p = 1; p <= global.dro_players; p++)
+    // the players in the game now: F1 to F3 can change their number after the session started
+    var np = (variable_global_exists("playeramount") && is_numeric(global.playeramount)) ? clamp(global.playeramount, 1, 3) : global.dro_players;
+    for (var p = 1; p <= np; p++)
     {
         var c = dronline_chara(p);
         if (!dronline_shown(c))
@@ -870,6 +873,7 @@ function dronline_cam_begin()
     // recover first if a previous draw ended without Post-Draw, then drop the previous frame's GUI snapshot
     dronline_cam_end();
     global.dro_cam_moved = false;
+    global.dro_cam_depth = 0;
     if (!global.dro_net || global.dro_connecting || global.dro_camera != "own")
         return;
     // the shared camera follows player 1 anyway, and with the leash on every character stays on the shared screen
@@ -906,17 +910,18 @@ function dronline_cam_begin()
     var cx = (c.sprite_index != -1) ? (c.bbox_left + c.bbox_right) / 2 : c.x;
     var cy = (c.sprite_index != -1) ? (c.bbox_top + c.bbox_bottom) / 2 : c.y;
     // the shared view while the own character is at least m px inside it; otherwise the view moves just as far as it
-    // must to keep the character m px inside, so it follows smoothly and never jumps
+    // must to keep the character m px inside, so it follows smoothly
     var m = 40;
     var tx = clamp(sx, cx + m - vw, cx - m);
     var ty = clamp(sy, cy + m - vh, cy - m);
+    var follow = (tx != sx || ty != sy);
+    // the game limits Kris's camera to the room and to the camera clamper he stands in (obj_mainchara's End Step); the
+    // own view keeps to the ones the own character stands in, so it never shows what the game keeps off screen
     var lc = 0;
     var rc = max(0, room_width - vw);
     var uc = 0;
     var dc = max(0, room_height - vh);
-    // the game limits Kris's camera to the camera clamper he stands in (obj_mainchara's End Step); once the own view
-    // has to move, it respects the one the own character stands in, so it never shows what the game keeps off screen
-    if (global.dro_obj_clamper >= 0 && (tx != sx || ty != sy))
+    if (global.dro_obj_clamper >= 0)
     {
         var cl = noone;
         var clo = global.dro_obj_clamper;
@@ -934,10 +939,12 @@ function dronline_cam_begin()
                 dc = cl.ymax;
         }
     }
-    if (tx != sx || ty != sy)
+    rc = max(lc, rc);
+    dc = max(uc, dc);
+    if (follow)
     {
-        tx = clamp(tx, lc, max(lc, rc));
-        ty = clamp(ty, uc, max(uc, dc));
+        tx = clamp(tx, lc, rc);
+        ty = clamp(ty, uc, dc);
     }
     // glide there; jump on a new room or after a cutscene
     if (global.dro_cam_room != room)
@@ -952,6 +959,20 @@ function dronline_cam_begin()
         global.dro_cam_x = tx;
     if (abs(ty - global.dro_cam_y) < 1)
         global.dro_cam_y = ty;
+    // the glide itself stays inside that clamper too. The game's camera does not glide into a clamper either: it is
+    // inside at once when Kris walks into one. So a glide that would start outside (the shared view keeps to Kris's
+    // clamper, which can be another one) starts at the clamper's edge, and on the way back the view goes straight to
+    // the shared one where the glide would leave the clamper.
+    if (follow)
+    {
+        global.dro_cam_x = clamp(global.dro_cam_x, lc, rc);
+        global.dro_cam_y = clamp(global.dro_cam_y, uc, dc);
+    }
+    else if (global.dro_cam_x < lc || global.dro_cam_x > rc || global.dro_cam_y < uc || global.dro_cam_y > dc)
+    {
+        global.dro_cam_x = sx;
+        global.dro_cam_y = sy;
+    }
     var rx = round(global.dro_cam_x);
     var ry = round(global.dro_cam_y);
     if (rx == round(sx) && ry == round(sy))
@@ -970,19 +991,30 @@ function dronline_cam_begin()
 // The drawing code that the patcher found to store a value computed from the camera reads the shared camera instead:
 // it becomes dro_cam_o(dro_cam_s() ? (value) : 0). dro_cam_s() puts the shared position back for that expression and
 // dro_cam_o() the own view again, so the stored value is the same on every machine while the drawing around it
-// still uses the own view. Outside the own view (no move pending) both do nothing.
+// still uses the own view. Such expressions can nest (the value calls a script that creates an instance whose Create
+// event has one too), so only the outermost dro_cam_o() puts the own view back. Outside the own view (no move
+// pending) the view stays as it is.
+function dro_cam_moved_here()
+{
+    return variable_global_exists("dro_cam_pending") && global.dro_cam_pending
+        && view_camera[0] == global.dro_cam_handle && room == global.dro_cam_moved_room;
+}
+
 function dro_cam_s()
 {
-    if (variable_global_exists("dro_cam_pending") && global.dro_cam_pending && view_camera[0] == global.dro_cam_handle
-        && room == global.dro_cam_moved_room)
+    if (!variable_global_exists("dro_cam_depth"))
+        global.dro_cam_depth = 0;
+    global.dro_cam_depth++;
+    if (dro_cam_moved_here())
         camera_set_view_pos(global.dro_cam_handle, global.dro_cam_sx, global.dro_cam_sy);
     return true;
 }
 
 function dro_cam_o(v)
 {
-    if (variable_global_exists("dro_cam_pending") && global.dro_cam_pending && view_camera[0] == global.dro_cam_handle
-        && room == global.dro_cam_moved_room)
+    if (variable_global_exists("dro_cam_depth") && global.dro_cam_depth > 0)
+        global.dro_cam_depth--;
+    if (variable_global_exists("dro_cam_depth") && global.dro_cam_depth == 0 && dro_cam_moved_here())
         camera_set_view_pos(global.dro_cam_handle, global.dro_cam_vx, global.dro_cam_vy);
     return v;
 }

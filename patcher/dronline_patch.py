@@ -539,8 +539,10 @@ def patch(a, work):
     # own camera: drawing code that would carry the own view into the game state reads the shared camera, or keeps
     # the own camera off while its object exists (patcher/camera_scan.py)
     try:
+        # strict: without the inheritance (export_code.csx writes it) the analysis would miss what parents and
+        # children read, so a missing or unreadable file counts as a failed analysis
         cam_gml, cam_note, _ = camera_scan.camera_rules(
-            texts, camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv")))
+            texts, camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv"), strict=True))
     except Exception as e:  # the analysis must never break a build: without it the own camera simply stays off
         cam_gml = camera_scan.UNSAFE_ALWAYS
         cam_note = "analysis failed (%s: %s), so camera=own keeps the shared view everywhere" % (type(e).__name__, e)

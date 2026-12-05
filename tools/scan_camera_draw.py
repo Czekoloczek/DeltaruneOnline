@@ -6,9 +6,11 @@ Run the patcher with --keep to get the folder (work/code; it also holds _object_
 inheritance). The script only reads that folder and prints entry names, line numbers and lines, so its output stays
 on your PC like the folder itself: don't paste it into issues.
 
-For every Draw-time event with a hit it prints the line, what kind of state it reaches and the decision:
-  fix       the patcher computes that line from the shared camera
-  unsafe    the object keeps the own camera off while it exists
+For every Draw-time event with a hit it prints the line, what kind of state it reaches and the decision, the same
+one the patcher makes (patcher/camera_scan.py, decide()):
+  fix       the patcher rewrites that line so that it is computed from the shared camera
+  unsafe    the object keeps the own camera off while it exists (also a line that would be fixed but can't be
+            rewritten, for example two statements on one line)
   harmless  only drawing code (or the object's own logic, which changes nothing outside it) reads the value
 --all also shows the harmless lines; --objects prints one line per object that keeps the own camera off.
 The analysis itself is patcher/camera_scan.py (its docstring explains the rules).
@@ -28,7 +30,7 @@ def main():
     texts = cs.load_folder(folder)
     parents = cs.read_parents(os.path.join(folder, "_object_parents.tsv"))
     report, _, _ = cs.analyze(texts, parents)
-    fixes, unsafe = cs.decide(report)
+    fixes, unsafe = cs.decide(report, texts)
     show_all = "--all" in sys.argv
     counts = {"fix": set(), "unsafe": set(), "harmless": set()}
     for label, entry, obj, hits in report:
