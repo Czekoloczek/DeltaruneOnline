@@ -1,0 +1,1332 @@
+"""Own camera (camera=own): the drawing code that would carry the own view into the game state, and what the patcher
+does about it.
+
+With camera=own, obj_time's Pre-Draw moves the view to the local character and its Post-Draw puts the shared camera
+back (docs/DESIGN.md, "Players off screen"). The Draw Begin, Draw and Draw End events, the Pre-Draw and Post-Draw
+events of other objects (and obj_time's own drawing code, but not its Post-Draw, where the restore comes first), and
+the user events and scripts they run, all read the own view in between. That is fine for drawing, but not where the
+value reaches the game state, which must be the same on every machine.
+
+analyze() reads every such event line by line (the decompiler's output is regular enough for that) and lists:
+
+  write    a camera is moved
+  store    a value computed from the camera goes into the game state, or goes where the camera decides (an index or
+           an instance chosen from it: global.slot[floor(camerax())] = 1)
+  branch   state changes only when a condition on the camera holds (for example an object that culls itself when
+           off screen and then advances a counter or calls random())
+
+classified by what the state is: position, global, other instance (also any store inside a with-block), a data
+structure (a write through an accessor such as m[? key], even through a local variable), a variable that some logic
+reads, create, destroy, random, a call, or only drawn (a variable that nothing but drawing code reads, or that the
+logic always sets itself before reading it: harmless). Inheritance counts: a parent's Draw event also runs for its
+children, so the logic of the parent, its ancestors and its descendants can read what it stores. Everything that
+drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is
+what Pre-Draw checks: the user events it runs (also through with (obj_x)), the Destroy and Clean Up events of the
+instances it destroys, the Create events of the instances it creates (and their parents'), a parent's event through
+event_inherited(), and so on from each of those. What runs for the instances of an object runs for its children's
+too, each in its own version of the event. The object of a new instance is read from its argument (create_targets),
+also through scripts that pass their own parameter on, which are resolved where they are called. An instance the
+analysis can't name (a variable, other) could be any object, so its events can't be looked up: that puts the object
+on the list. A name read as receiver.name counts only where the receiver can be the object (its family, other, a
+variable or an array element). A script that returns a value computed from such a variable carries it to its caller
+(scripts run in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that
+does. A script that returns what a state-changing call gives (return instance_create(...)) changes state.
+
+Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
+are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
+draws sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing).
+
+camera_rules() then decides, per line and per object (decide(), which tools/scan_camera_draw.py prints too):
+
+  * a variable read only by logic that never leaves its object (no positions, globals, other instances, new or
+    destroyed instances, random numbers, sounds or data structures) may differ between machines: it is the object's
+    own business (for example the alpha of the window border) and changes nothing else;
+  * a value stored straight from a camera read, into a global, a data structure or a variable that some logic
+    reads, is computed from the shared camera instead: the patcher wraps the right-hand side in
+    dro_cam_o(dro_cam_s() ? (...) : 0), which puts the shared position back for that expression only (wrap_line;
+    a line it can't rewrite counts as below);
+  * anything else (positions, new instances, random numbers, camera moves, values that went through local variables
+    or scripts first, targets chosen by the camera, state changed under a camera condition) puts the object on a
+    list: while one of these objects exists, the own camera stays on the shared view (dro_cam_unsafe(), generated
+    here).
+
+It is deliberately on the cautious side: a hit may be harmless, but a missed one would desync.
+"""
+import os
+import re
+from collections import defaultdict
+
+CAM_READ = re.compile(
+    r"\b(?:camerax|cameray|cameraxy)\s*\("
+    r"|\bcamera_get_view_[xy]\s*\("
+    r"|\b__view_get\s*\(\s*e__VW\.(?:XView|YView)\b"
+    r"|\bview_[xy]view\b"
+)
+CAM_WRITE = re.compile(
+    r"\bcamera_set_view_pos\s*\(|\bcamera_set_view_target\s*\("
+    r"|\b__view_set\s*\(\s*e__VW\.(?:XView|YView|Object)\b"
+)
+BUILTIN_EFFECTS = [
+    ("create", r"instance_create\w*|instance_copy|instance_change"),
+    ("destroy", r"instance_destroy"),
+    ("random", r"random|irandom|random_range|irandom_range|choose|randomize|random_set_seed|dro_random\w*"
+               r"|dro_irandom\w*|dro_choose|dro_randomize|array_shuffle\w*|ds_list_shuffle"),
+    ("call", r"instance_activate\w*|instance_deactivate\w*|event_user|event_perform\w*|room_goto\w*|room_restart"
+             r"|game_change|dro_game_change|game_end|game_restart|ds_(?:list|map|grid|queue|stack|priority)_(?:add"
+             r"|set|replace|delete|clear|insert|destroy|create)\w*|array_(?:push|pop|insert|delete|resize|copy|sort)\w*"
+             r"|audio_play_sound\w*|snd_play\w*|mus_play\w*|snd_stop\w*|audio_stop\w*|dro_aud\w*|path_start|path_end"
+             r"|motion_set|motion_add|move_towards_point|move_contact\w*|move_outside\w*|move_snap|alarm_set"
+             r"|variable_instance_set|variable_global_set|struct_set|layer_\w+_(?:x|y|create|destroy)"),
+]
+BUILTIN_RX = [(k, re.compile(r"\b(?:%s)\s*\(" % rx)) for k, rx in BUILTIN_EFFECTS]
+ANY_EFFECT = re.compile(r"\b(?:%s)\s*\(" % "|".join(rx for _, rx in BUILTIN_EFFECTS))
+POSITION = {"x", "y", "xstart", "ystart", "xprevious", "yprevious", "hspeed", "vspeed", "speed", "direction",
+            "gravity", "friction", "image_xscale", "image_yscale", "image_angle", "sprite_index", "mask_index",
+            "visible", "depth", "solid", "persistent", "image_index", "image_speed", "path_position", "layer",
+            "alarm", "timeline_index", "timeline_position", "timeline_running", "path_index", "path_speed"}
+ASSIGN_OPS = ("??=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "=")
+NAME = re.compile(r"[A-Za-z_]\w*")
+VAR_KW = re.compile(r"var\s+")
+# an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
+ACCESSOR = re.compile(r"\[\s*[?|#@$]")
+INCDEC = re.compile(r"^(?:\+\+|--)\s*(?P<a>[\w.\[\]]+)\s*;?$|^(?P<b>[\w.\[\]]+)\s*(?:\+\+|--)\s*;?$")
+CONTROL = re.compile(r"^(?:else\s+)?(?:if|while|for|switch|repeat|with|until)\s*\((?P<cond>.*)\)\s*;?$")
+CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+WORD = re.compile(r"\b[A-Za-z_]\w*\b")
+BARE_WORD = re.compile(r"(?<![.\w])[A-Za-z_]\w*\b(?!\s*\.)")
+FUNC_START = re.compile(r"^function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
+DRAW_EVENTS = ("Draw_0", "Draw_72", "Draw_73", "Draw_76", "Draw_77")
+OBJ_EVENT = re.compile(r"^gml_Object_(?P<obj>.+)_(?P<ev>(?:Create|Destroy|Alarm|Step|Collision|Keyboard|Mouse|Other"
+                       r"|Draw|KeyPress|KeyRelease|PreCreate|CleanUp|Gesture|Trigger)_\d+|Collision_\w+)$")
+# leaving an object: positions, globals, other instances (dotted or through with), done on a line of logic
+ESCAPE = re.compile(
+    r"\bwith\s*\("
+    r"|^\s*global\.\w+(?:\s*\[[^;]*?\])?\s*(?:=|\+=|-=|\*=|/=|%%=|\|=|&=|\^=)(?!=)"
+    r"|^\s*(?:%s)\s*(?:=|\+=|-=|\*=|/=)(?!=)"
+    r"|^\s*[A-Za-z_]\w*(?:\s*\[[^;]*?\])?\.\w+(?:\s*\[[^;]*?\])?\s*(?:=|\+=|-=|\*=|/=|%%=|\|=|&=|\^=)(?!=)"
+    r"|(?:\+\+|--)\s*(?:global\.|[A-Za-z_]\w*\.)|(?:global\.\w+|[A-Za-z_]\w*\.\w+)\s*(?:\+\+|--)"
+    % "|".join(sorted(POSITION)), re.M)
+# checks that hold only while the own camera is off (it moves only while the players walk freely: no menu, textbox,
+# cutscene or battle): an open Dark World menu, global.interact other than 0, a battle. menu_guard() accepts a
+# condition that is one of these on its own or joined to others by && only.
+MENU_TERM = re.compile(
+    r"global\.menuno\s*(?:==\s*[1-9]\d*|>=\s*[1-9]\d*|>\s*\d+)"
+    r"|global\.interact\s*==\s*(?P<interact>[1-9]\d*)"
+    r"|global\.fighting(?:\s*(?:==\s*(?:1|true)|!=\s*(?:0|false)))?"
+)
+# what drawing code sets itself (filled by analyze()): drawing code runs after obj_time's Pre-Draw moved the view, so
+# a check on a value it sets may hold in a later Draw event of the same frame while the own view is on. interact:
+# the values it gives global.interact (None for one that is not a constant); menuno, fighting: whether it can give
+# global.menuno a value above 0, or global.fighting one other than 0
+DRAW_SETS = {"interact": set(), "menuno": False, "fighting": False}
+MENU_SET = re.compile(r"\bglobal\.(interact|menuno|fighting)\s*(\+\+|--|\?\?=|[-+*/%|&^]=|=(?!=))\s*([^;\n]*)"
+                      r"|(?:\+\+|--)\s*global\.(interact|menuno|fighting)\b")
+# what each object's drawing code creates, and the parents (filled by analyze(), used by decide())
+LAST_CREATES = {}
+LAST_PARENTS = {}
+SAFE_OPEN = "dro_cam_o(dro_cam_s() ? ("
+SAFE_CLOSE = ") : 0)"
+
+
+def call_args(expr):
+    """(name, argument text) for every call in an expression, with nested parentheses matched."""
+    out = []
+    for m in CALL.finditer(expr):
+        depth, i = 0, m.end() - 1
+        start = i + 1
+        while i < len(expr):
+            if expr[i] == "(":
+                depth += 1
+            elif expr[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        out.append((m.group(1), expr[start:i]))
+    return out
+
+
+def split_top(text, sep=","):
+    """The parts of `text` between top-level `sep` characters (outside parentheses, brackets and braces)."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def unwrap(expr):
+    """The expression without parentheses around the whole of it: ((a == 1)) -> a == 1, but (a) == (b) stays."""
+    e = expr.strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        for k, c in enumerate(e):
+            depth += (c == "(") - (c == ")")
+            if depth == 0 and k < len(e) - 1:
+                return e
+        e = e[1:-1].strip()
+    return e
+
+
+def top_level_and(cond):
+    """The parts of a condition joined by && (or `and`) at its top level; None when anything else joins parts there
+    (||, or, ^^, xor, ?:), since then no single part has to hold."""
+    c = unwrap(cond)
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(c):
+        ch = c[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            if c.startswith("&&", i):
+                parts.append(c[start:i])
+                i += 2
+                start = i
+                continue
+            if c.startswith("||", i) or c.startswith("^^", i) or ch == "?":
+                return None
+            w = re.match(r"(and|or|xor)\b", c[i:]) if i == 0 or not (c[i - 1].isalnum() or c[i - 1] == "_") \
+                else None
+            if w:
+                if w.group(1) != "and":
+                    return None
+                parts.append(c[start:i])
+                i += 3
+                start = i
+                continue
+        i += 1
+    parts.append(c[start:])
+    return [p.strip() for p in parts]
+
+
+def menu_guard(cond):
+    """True when a condition holds only while the own camera is off: one of its parts joined by && is a MENU_TERM
+    (nothing negates or compares it further), for a value that no drawing code sets (DRAW_SETS)."""
+    for part in top_level_and(cond) or ():
+        m = MENU_TERM.fullmatch(unwrap(part))
+        if not m:
+            continue
+        if m.group(0).startswith("global.menuno") and DRAW_SETS["menuno"]:
+            continue
+        if m.group(0).startswith("global.fighting") and DRAW_SETS["fighting"]:
+            continue
+        if m.group("interact") and ({m.group("interact"), None} & DRAW_SETS["interact"]):
+            continue
+        return True
+    return False
+
+
+def note_menu_sets(text):
+    """Adds to DRAW_SETS what this code, which runs while the game draws, sets; True when that added anything."""
+    before = (set(DRAW_SETS["interact"]), DRAW_SETS["menuno"], DRAW_SETS["fighting"])
+    for m in MENU_SET.finditer(strip_strings(text)):
+        name = m.group(1) or m.group(4)
+        value = m.group(3).strip() if m.group(2) == "=" else None
+        const = None
+        if value is not None and re.fullmatch(r"-?\d+", value):
+            const = int(value)
+        elif value in ("true", "false"):
+            const = int(value == "true")
+        if name == "interact":
+            DRAW_SETS["interact"].add(None if const is None else str(const))
+        elif name == "menuno":
+            DRAW_SETS["menuno"] |= const is None or const > 0
+        else:
+            DRAW_SETS["fighting"] |= const != 0
+    return before != (DRAW_SETS["interact"], DRAW_SETS["menuno"], DRAW_SETS["fighting"])
+
+
+def strip_strings(text):
+    """Blank out string literals and // comments, so names inside them don't count. Every other character keeps its
+    place. A comment and an unclosed string end at the end of their line: whole entries go through here too."""
+    out, q, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\n":
+            q = None
+            out.append(c)
+        elif q:
+            if c == "\\" and i + 1 < len(text) and text[i + 1] != "\n":
+                out.append("  ")
+                i += 2
+                continue
+            out.append(c if c == q else " ")
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+            out.append(c)
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            if end < 0:
+                break
+            i = end
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+class Assignment:
+    """One `[var ]target op value[;]` line, read by match_assign: group() and span() for var, lhs, op and rhs, as a
+    regular expression's match gives them."""
+
+    def __init__(self, s, spans):
+        self.s, self.spans = s, spans
+
+    def group(self, name):
+        a, b = self.spans[name]
+        return None if a < 0 else self.s[a:b]
+
+    def span(self, name):
+        return self.spans[name]
+
+
+def match_assign(s):
+    """Reads `[var ]target op value[;]` from the start of s, or gives None (a comparison, a call, anything else).
+    The target is a name followed by indexes and .name parts; brackets are matched, so nested indexes work. A scan
+    from left to right instead of one regular expression, which would backtrack exponentially over consecutive
+    indexes on a line that turns out not to be an assignment."""
+    spans = {"var": (-1, -1)}
+    i = 0
+    m = VAR_KW.match(s)
+    if m:
+        spans["var"] = (0, m.end())
+        i = m.end()
+    m = NAME.match(s, i)
+    if not m:
+        return None
+    start, i = i, m.end()
+    while i < len(s):
+        j = i
+        while j < len(s) and s[j] in " \t":
+            j += 1
+        if j < len(s) and s[j] == "[":
+            depth = 0
+            while j < len(s):
+                if s[j] == "[":
+                    depth += 1
+                elif s[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif s[j] == ";":
+                    return None
+                j += 1
+            if j >= len(s):
+                return None
+            i = j + 1
+        elif s[i] == "." and NAME.match(s, i + 1):
+            i = NAME.match(s, i + 1).end()
+        else:
+            break
+    spans["lhs"] = (start, i)
+    while i < len(s) and s[i] in " \t":
+        i += 1
+    op = next((o for o in ASSIGN_OPS if s.startswith(o, i)), None)
+    if op is None or s.startswith("=", i + len(op)):
+        return None
+    spans["op"] = (i, i + len(op))
+    i += len(op)
+    while i < len(s) and s[i] in " \t":
+        i += 1
+    end = len(s.rstrip())
+    if end > i and s[end - 1] == ";":
+        end -= 1
+    spans["rhs"] = (i, max(i, end))
+    return Assignment(s, spans)
+
+
+def outside_index(target):
+    """The target without what its brackets hold: a.b[c.d].e -> a.b[].e"""
+    out, depth = [], 0
+    for c in target:
+        if c == "[":
+            if depth == 0:
+                out.append(c)
+            depth += 1
+        elif c == "]":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                out.append(c)
+        elif depth == 0:
+            out.append(c)
+    return "".join(out)
+
+
+def writes_field(target):
+    """True when the target writes a variable of some instance or struct (a .name part outside the brackets)."""
+    return "." in outside_index(target)
+
+
+def split_functions(texts):
+    """name -> (entry, parameters, body lines) for every top-level function of the global scripts."""
+    funcs = {}
+    for entry, text in texts.items():
+        if not entry.startswith("gml_GlobalScript_"):
+            continue
+        lines = text.split("\n")
+        i = 0
+        while i < len(lines):
+            m = FUNC_START.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            j = i + 1
+            while j < len(lines) and lines[j] != "}":
+                j += 1
+            params = [p.split("=")[0].strip() for p in m.group(2).split(",") if p.strip()]
+            funcs[m.group(1)] = (entry, params, lines[i + 1:j])
+            i = j + 1
+    return funcs
+
+
+class Body:
+    """One event or function, scanned line by line.
+    hits: (kind, line, target, text, via, direct); direct = the value comes straight from a camera read on that
+    line (not through a local variable, a script's own stores or a camera condition), so wrapping the line's
+    right-hand side in the shared camera is enough."""
+
+    def __init__(self, lines, params, info, source=None, returning=()):
+        self.lines = [strip_strings(l.rstrip()) for l in lines]
+        self.params = set(params)
+        self.info = info
+        # what taints: the camera (default), or with `source` the names of instance variables that hold a value
+        # computed from it (var_escapes), read by logic where the camera itself is the shared one; then `returning`
+        # names the scripts and methods that return a value computed from those variables
+        self.source = source or CAM_READ
+        self.var_mode = source is not None
+        self.returning = set(returning)
+        self.hits = []
+        self.menu_lines = set()  # lines that run only while a menu, textbox, cutscene or battle is on
+        self.cam_vars = set()    # instance variables this body sets from the camera or under a camera condition
+        self.reads = self.writes = self.effects = self.returns = False
+
+    def fn(self, name, key):
+        return self.info.get(name, {}).get(key)
+
+    def is_cam(self, expr, tainted):
+        if self.source.search(expr) or any(w in tainted for w in WORD.findall(expr)):
+            return True
+        if self.var_mode:
+            return any(n in self.returning for n in CALL.findall(expr))
+        return any(self.fn(n, "returns") for n in CALL.findall(expr))
+
+    def effect_calls(self, expr):
+        """(kind, name) for every call on the line that changes state."""
+        out = []
+        for kind, rx in BUILTIN_RX:
+            for m in rx.finditer(expr):
+                out.append((kind, m.group(0).rstrip("( ")))
+        for name in CALL.findall(expr):
+            if self.fn(name, "effects"):
+                out.append(("call", name))
+        return out
+
+    def calls(self, n, s, expr, tainted, under):
+        for name in CALL.findall(expr):
+            # only the direct callee is named: a chain through recursive scripts would grow without end
+            for kind, _, target, _, _, _ in (self.fn(name, "stores") or ()) if not self.var_mode else ():
+                self.hits.append((kind, n, target, s, name, False))
+        args = {}
+        for name, text in call_args(expr):
+            args.setdefault(name, []).append(text)
+        # a camera value that decides inside the expression (?:, &&, ||) whether a call runs gates that call
+        gated = bool(re.search(r"\?|&&|\|\||\band\b|\bor\b", expr)) and self.is_cam(expr, tainted)
+        under = under or gated
+        for kind, name in self.effect_calls(expr):
+            if self.fn(name, "stores") and not self.var_mode:
+                continue
+            # the camera has to reach this call's own arguments: draw_text(xx, y, f(z)) does not hand xx to f
+            texts = args.get(name, [expr])
+            arg_cam = any(self.is_cam(t, tainted) for t in texts)
+            if under:
+                self.hits.append(("branch", n, kind if kind != "call" else "call " + name, s, "", False))
+            elif arg_cam:
+                self.hits.append(("store", n, kind if kind != "call" else "call " + name, s, "", False))
+
+    def scan(self):
+        local = set(self.params) | {"argument", "argument_count"} | {"argument%d" % k for k in range(16)}
+        tainted = set()
+        ctl = []                 # open control regions: (indent, from a camera condition)
+        rest = False             # an exit under a camera condition: everything after it depends on that condition
+        menu = []                # open menu-only regions (indent): the own camera is off whenever they run
+        withs = []               # open with-blocks (indent): their assignments write other instances
+        literal = None           # (local, indent) while inside a multi-line struct or array literal
+        for n, line in enumerate(self.lines, 1):
+            s = line.strip()
+            if not s:
+                continue
+            ind = len(line) - len(line.lstrip(" "))
+            while ctl and (ind < ctl[-1][0] or (ind == ctl[-1][0] and s not in ("{", "}")
+                                               and not s.startswith("else"))):
+                ctl.pop()
+            while menu and (ind < menu[-1] or (ind == menu[-1] and s not in ("{", "}"))):
+                menu.pop()
+            while withs and (ind < withs[-1] or (ind == withs[-1] and s not in ("{", "}"))):
+                withs.pop()
+            in_menu = bool(menu)
+            under = rest or any(t for _, t in ctl)
+            names = CALL.findall(s)
+            if CAM_READ.search(s) or any(self.fn(c, "reads") for c in names):
+                self.reads = True
+            if CAM_WRITE.search(s) or any(self.fn(c, "writes") for c in names):
+                self.writes = True
+                via = next((c for c in names if self.fn(c, "writes")), "")
+                # following variables (var_escapes), a camera move counts where it uses one or runs under a
+                # condition on one: it moves the shared camera, which every machine reads
+                if not self.var_mode or under or self.is_cam(s, tainted):
+                    self.hits.append(("write", n, "camera", s, via, False))
+            if in_menu:
+                self.menu_lines.add(n)
+            m = CONTROL.match(s)
+            if m:
+                cond = m.group("cond")
+                cam = self.is_cam(cond, tainted)
+                ctl.append((ind, cam))
+                if s.startswith("with") and not re.match(r"^\s*(?:self|id)\s*$", cond):
+                    withs.append(ind)
+                # only an if whose whole condition guarantees the menu (not else if, a loop or a with-block)
+                if s.startswith("if") and menu_guard(cond):
+                    menu.append(ind)
+                if self.effect_calls(cond):
+                    self.effects = True
+                self.calls(n, s, cond, tainted, under)
+                continue
+            if s.rstrip(";") in ("continue", "break") and under:
+                rest = True
+                continue
+            if s.rstrip(";") == "exit" or s.startswith("return"):
+                # a script returns a camera value when it returns one, answers under a camera condition, or
+                # returns an instance variable it set from the camera (instance variables count as bare names)
+                if s.startswith("return") and (self.is_cam(s[6:], tainted) or under or
+                                               any(w in self.cam_vars for w in BARE_WORD.findall(s[6:]))):
+                    self.returns = True
+                if under:
+                    rest = True
+                    self.hits.append(("branch", n, "exit", s, "", False))
+                if s.startswith("return"):
+                    # return instance_create(px, 0, obj_x): the script changes state with what its caller passes
+                    if self.effect_calls(s[6:]):
+                        self.effects = True
+                    self.calls(n, s, s[6:], tainted, under)
+                continue
+            if literal and (ind > literal[1] or s in ("{", "[")):
+                if self.is_cam(s, tainted):
+                    tainted.add(literal[0])
+                continue
+            if literal and ind == literal[1] and s.startswith(("}", "]")):
+                if self.is_cam(s, tainted):
+                    tainted.add(literal[0])
+                literal = None
+                continue
+            literal = None
+            m = match_assign(s)
+            nxt = self.lines[n].strip() if n < len(self.lines) else ""
+            opens = m and (m.group("rhs").rstrip().endswith(("{", "[")) or
+                           (not m.group("rhs").strip() and nxt in ("{", "[")))
+            if opens and (m.group("var") or m.group("lhs") in local):
+                local.add(re.split(r"[\s\[.]", m.group("lhs"), 1)[0])
+                literal = (re.split(r"[\s\[.]", m.group("lhs"), 1)[0], ind)
+                if self.is_cam(m.group("rhs"), tainted):
+                    tainted.add(literal[0])
+                continue
+            if m:
+                lhs, rhs, op = m.group("lhs"), m.group("rhs"), m.group("op")
+                base = _base(lhs)
+                tail = lhs[len(base):]
+                field = writes_field(lhs)
+                accessor = bool(ACCESSOR.search(lhs))
+                cam = self.is_cam(rhs, tainted) or (op != "=" and self.is_cam(lhs, tainted))
+                # the target itself can depend on the camera: an index (global.slot[floor(camerax())] = 1) or the
+                # instance written to (inst.x = 1, where inst was found at the camera). Computing the value from
+                # the shared camera does not change where it goes, so such a line is never just wrapped.
+                tgt = self.is_cam(tail, tainted) or (field and self.is_cam(lhs.split(".")[0], tainted))
+                if self.effect_calls(rhs) or self.effect_calls(tail):
+                    self.effects = True
+                self.calls(n, s, rhs, tainted, under)
+                if CALL.search(tail):
+                    self.calls(n, s, ACCESSOR.sub("[", tail), tainted, under)
+                if (m.group("var") or (base in local and not field)) and not accessor:
+                    local.add(base)
+                    if cam or tgt or under:
+                        tainted.add(base)
+                    elif op == "=" and "[" not in lhs and not ctl and not rest:
+                        # only an unconditional reassignment clears it: inside a branch, the other path keeps the
+                        # value from the camera
+                        tainted.discard(base)
+                    continue
+                self.effects = True
+                if (cam or tgt or under) and not field and not accessor and not withs:
+                    self.cam_vars.add(base)
+                if cam or tgt or under:
+                    direct = (cam and not tgt and not under and not any(w in tainted for w in WORD.findall(rhs))
+                              and not (op != "=" and self.is_cam(lhs, tainted))
+                              and s.endswith(";") and ";" not in s[:-1])
+                    target = lhs if not withs or field or lhs.startswith("global.") else "other." + lhs
+                    self.hits.append(("store" if cam or tgt else "branch", n, target, s, "", direct))
+                continue
+            m = INCDEC.match(s)
+            if m:
+                target = m.group("a") or m.group("b")
+                if target.split("[")[0].split(".")[0] in local and "." not in target:
+                    if under:
+                        tainted.add(target.split("[")[0])
+                    continue
+                self.effects = True
+                if under:
+                    if withs and "." not in target:
+                        target = "other." + target
+                    self.hits.append(("branch", n, target, s, "", False))
+                continue
+            if self.effect_calls(s):
+                self.effects = True
+            self.calls(n, s, s, tainted, under)
+        return self
+
+
+def script_info(funcs):
+    """Fixpoint over the scripts: which ones read or move the camera, return a value computed from it, change state,
+    and what camera-derived state they store themselves (in the caller's scope)."""
+    info = {name: {"reads": False, "writes": False, "effects": False, "returns": False, "stores": []}
+            for name in funcs}
+    for _ in range(50):
+        changed = False
+        for name, (_, params, lines) in funcs.items():
+            b = Body(lines, params, info).scan()
+            stores, seen = [], set()
+            for h in b.hits:
+                key = (h[0], h[2], h[4])
+                if h[2] != "exit" and key not in seen:
+                    seen.add(key)
+                    stores.append(h)
+            new = {"reads": b.reads, "writes": b.writes, "effects": b.effects or b.writes, "returns": b.returns}
+            for k, v in new.items():
+                if v and not info[name][k]:
+                    info[name][k] = True
+                    changed = True
+            if seen - {(h[0], h[2], h[4]) for h in info[name]["stores"]}:
+                info[name]["stores"] = stores
+                changed = True
+        if not changed:
+            break
+    return info
+
+
+def family(obj, parents, children):
+    """The object, its ancestors and its descendants: whose logic can see what this object's events store."""
+    out, todo = {obj}, [obj]
+    p = parents.get(obj)
+    while p and p not in out:
+        out.add(p)
+        p = parents.get(p)
+    while todo:
+        o = todo.pop()
+        for c in children.get(o, ()):
+            if c not in out:
+                out.add(c)
+                todo.append(c)
+    return out
+
+
+def overwritten_first(name, bodies, funcs):
+    """True when every body that uses `name` sets it first: its first line that mentions the name, or calls a script
+    that does, is an unconditional assignment at the top of the body (indentation 0) whose value does not read the
+    name. Then a value that drawing code leaves in it never reaches that logic."""
+    rx = re.compile(r"\b%s\b" % re.escape(name))
+    uses = {f for f, (_, _, lines) in funcs.items() if rx.search(strip_strings("\n".join(lines)))}
+    for lines in bodies:
+        for line in lines:
+            t = strip_strings(line.rstrip())
+            if not t.strip():
+                continue
+            mentions = rx.search(t) or any(c in uses for c in CALL.findall(t))
+            if not mentions:
+                continue
+            m = match_assign(t.strip())
+            if (len(t) - len(t.lstrip(" "))) == 0 and m and not m.group("var") and m.group("op") == "=" \
+                    and m.group("lhs") == name and not rx.search(m.group("rhs")) \
+                    and not any(c in uses for c in CALL.findall(m.group("rhs"))):
+                break
+            return False
+    return True
+
+
+def returning_scripts(names, rx, info, scripts):
+    """The scripts that return a value computed from the instance variables `names` (they run in the caller's scope,
+    so they read the caller's variables), also through other such scripts, and the methods (functions kept in
+    variables, not followed) whose bodies mention one of the names. scripts = (funcs, words, calls, method_words)."""
+    if not scripts:
+        return set()
+    funcs, words, calls, method_words = scripts
+    out = {name for name, w in method_words.items() if w & names}
+    todo = {f for f in funcs if words[f] & names} | {f for f in funcs if calls[f] & out}
+    while todo:
+        new = set()
+        for f in sorted(todo):
+            if Body(funcs[f][2], funcs[f][1], info, source=rx, returning=out).scan().returns:
+                new.add(f)
+        new -= out
+        if not new:
+            break
+        out |= new
+        # a script that calls one of them can return its value too (looked at again if it was before)
+        todo = {f for f in funcs if calls[f] & new and f not in out}
+    return out
+
+
+def var_escapes(seeds, bodies, info, dotted, grown=None, scripts=None):
+    """True when an instance variable in `seeds` (holding a value computed from the camera) can reach state outside
+    its object through `bodies` (all events of the object's family and the scripts they call, which run in the
+    object's scope): a position, a global, another instance, a new or destroyed instance, random numbers, a sound, a
+    data structure, a camera move that uses it, or a call that changes state with it. Variables assigned from it are
+    followed, and so are the values of scripts that return it (`scripts`, see returning_scripts)."""
+    names = set(seeds)
+    for _ in range(20):
+        if names & dotted:
+            return True
+        rx = re.compile(r"\b(?:%s)\b" % "|".join(sorted(re.escape(v) for v in names)))
+        returning = returning_scripts(names, rx, info, scripts)
+        grew = False
+        for lines in bodies:
+            b = Body(lines, (), info, source=rx, returning=returning).scan()
+            for kind, n, target, s, via, direct in b.hits:
+                if target == "exit":
+                    continue
+                base = _base(target)
+                if target.startswith(("global.", "call ")) or target in ("create", "destroy", "random", "camera") \
+                        or writes_field(target) or ACCESSOR.search(target) or base in POSITION:
+                    return True
+                if base not in names:
+                    names.add(base)
+                    grew = True
+        if not grew:
+            if grown is not None:
+                grown.update(names)
+            return False
+    return True
+
+
+def analyze(texts, parents=None):
+    """[(label, entry, object, [(kind, line, what, text, via, direct)])] for every Draw-time event with a hit, where
+    `what` is the class of the state it reaches (see the module docstring)."""
+    parents = parents or {}
+    children = defaultdict(set)
+    for c, p in parents.items():
+        children[p].add(c)
+    DRAW_SETS["interact"] = set()
+    DRAW_SETS["menuno"] = DRAW_SETS["fighting"] = False
+    funcs = split_functions(texts)
+    calls = {name: set(CALL.findall(strip_strings("\n".join(lines)))) & set(funcs)
+             for name, (_, _, lines) in funcs.items()}
+    words = {name: set(WORD.findall(strip_strings("\n".join(lines)))) for name, (_, _, lines) in funcs.items()}
+    func_escapes = {name: bool(ESCAPE.search(strip_strings("\n".join(lines)))
+                               or ANY_EFFECT.search(strip_strings("\n".join(lines))))
+                    for name, (_, _, lines) in funcs.items()}
+
+    def closure(names):
+        seen, todo = set(), list(names)
+        while todo:
+            f = todo.pop()
+            if f not in seen and f in funcs:
+                seen.add(f)
+                todo.extend(calls[f])
+        return seen
+
+    info = script_info(funcs)
+    methods = method_bodies(texts)
+    # scripts that make an instance of an object their caller passes (the game's instance_create is one): the
+    # argument positions, so that a call names the object
+    wrappers = {f: set() for f in funcs}
+    for _ in range(50):
+        grew = False
+        for f, (_, params, lines) in funcs.items():
+            for r in create_targets("\n".join(lines), params, wrappers):
+                if isinstance(r, int) and r not in wrappers[f]:
+                    wrappers[f].add(r)
+                    grew = True
+        if not grew:
+            break
+
+    obj_entries = defaultdict(list)   # object -> all its code entries
+    for entry in texts:
+        m = OBJ_EVENT.match(entry)
+        if m:
+            obj_entries[m.group("obj")].append(entry)
+    logic = defaultdict(set)     # object -> names its non-Draw events and their scripts use
+    escapes = defaultdict(bool)  # object -> its logic changes state outside the object
+    dotted_by = defaultdict(set)  # name -> what it is read through as receiver.name outside drawing
+    for entry, text in texts.items():
+        m = OBJ_EVENT.match(entry)
+        if m and m.group("ev").startswith("Draw_"):
+            continue
+        t = "\n".join(strip_strings(l) for l in text.split("\n"))
+        for recv, name in DOT_READ.findall(t):
+            dotted_by[name].add(recv or "?")
+        if m:
+            obj = m.group("obj")
+            fs = closure(set(CALL.findall(t)) & set(funcs))
+            logic[obj].update(WORD.findall(t))
+            for f in fs:
+                logic[obj].update(words[f])
+            if ESCAPE.search(t) or ANY_EFFECT.search(t) or any(func_escapes[f] for f in fs):
+                escapes[obj] = True
+    LAST_PARENTS.clear()
+    LAST_PARENTS.update(parents)
+    reach_cache = {}
+
+    def reach_parts(entry):
+        """The code that runs with this entry: its lines outside menu-only regions (the own camera is off while they
+        run), and the scripts those lines call."""
+        if entry not in reach_cache:
+            lines = texts[entry].split("\n")
+            menu_lines = Body(lines, (), info).scan().menu_lines
+            live = "\n".join(strip_strings(l) for k, l in enumerate(lines, 1) if k not in menu_lines)
+            reach_cache[entry] = (live, sorted(closure(set(CALL.findall(live)) & set(funcs))))
+        return reach_cache[entry]
+
+    def reach_of(entry):
+        live, fs = reach_parts(entry)
+        return "\n".join([live] + ["\n".join(strip_strings(l) for l in funcs[f][2]) for f in fs])
+
+    def made_by(entry):
+        """The objects whose instances the entry's code makes (create_targets), "?" for one it can't name: an object
+        that a script's parameter names is decided where the script is called."""
+        live, fs = reach_parts(entry)
+        out = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
+        for f in fs:
+            out |= {r for r in create_targets("\n".join(funcs[f][2]), funcs[f][1], wrappers) if not isinstance(r, int)}
+        return out
+
+    def chain_of(o):
+        out = []
+        while o and o not in out:
+            out.append(o)
+            o = parents.get(o)
+        return out
+
+    def event_entry(o, ev):
+        """The entry that runs event `ev` for an instance of o: its own, or the nearest ancestor's."""
+        return next((e for e in ("gml_Object_%s_%s" % (c, ev) for c in chain_of(o)) if e in texts), None)
+
+    def below(o):
+        """o and its descendants: what runs for the instances of o (with (o), instance_destroy(o), or the code's own
+        instance, which can be a child) runs for its children's instances too, each in its own version."""
+        out, todo = [], [o]
+        while todo:
+            c = todo.pop(0)
+            if c not in out:
+                out.append(c)
+                todo.extend(sorted(children.get(c, ())))
+        return out
+
+    def traverse():
+        """(events, unknown): the Draw-time events and everything they run right away, as (label, entry, owner:
+        whose variables the code writes, trigger: whose presence), and per drawing object the instances it uses
+        that the analysis can't name, as (what, where). Fills LAST_CREATES."""
+        events, unknown = [], defaultdict(list)
+        LAST_CREATES.clear()
+        reach_cache.clear()
+        for entry in sorted(texts):
+            m = OBJ_EVENT.match(entry)
+            if not m or m.group("ev") not in DRAW_EVENTS:
+                continue
+            obj = m.group("obj")
+            if obj == "obj_time" and m.group("ev") == "Draw_77":
+                continue    # the patcher puts dronline_cam_end() first in it, so the rest runs with the shared view
+            events.append((entry, entry, obj, obj))
+            # what this drawing code runs right away, inside it, and so on: user events (also through with (obj_x)),
+            # the Destroy and Clean Up events of instances it destroys, the Create events of instances it creates
+            # (and their parents'), and a parent's event through event_inherited(). What runs for the instances of
+            # an object runs for its children's instances too. What they find counts for this object, whose
+            # presence is checked in Pre-Draw. An instance the analysis can't name (a variable, other) could be any
+            # object, so its events can't be looked up: that puts this object on the list.
+            src = entry[len("gml_Object_"):]
+            made_all = set()
+            todo, seen = [(entry, obj)], {(entry, obj)}
+
+            def add(e, how, owner):
+                if e and (e, owner) not in seen:
+                    seen.add((e, owner))
+                    events.append(("%s (%s %s)" % (e, how, src), e, owner, obj))
+                    todo.append((e, owner))
+            while todo:
+                cur, owner = todo.pop(0)
+                reach = reach_of(cur)
+                for target, k in sorted(user_events(reach), key=str):
+                    if target == "?":
+                        unknown[obj].append(("call event_user", "event_user(%s) of an instance (%s)" % (k, cur)))
+                        continue
+                    for o in below(target or owner):
+                        add(event_entry(o, "Other_%d" % (10 + int(k))), "run from", target or owner)
+                for target in sorted(destroyed_objects(reach), key=str):
+                    if target == "?":
+                        unknown[obj].append(("destroy", "instance_destroy of an instance (%s)" % cur))
+                        continue
+                    for o in below(target or owner):
+                        for ev in ("Destroy_0", "CleanUp_0"):
+                            add(event_entry(o, ev), "destroyed from", target or owner)
+                for made in sorted(made_by(cur)):
+                    if made == "?":
+                        unknown[obj].append(("create", "an instance of an object (%s)" % cur))
+                        continue
+                    made_all.add(made)
+                    for c in chain_of(made):
+                        add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
+                            "created from", made)
+                mc = OBJ_EVENT.match(cur)
+                if cur != entry and mc and INHERITED.search(reach):
+                    parent = parents.get(mc.group("obj"))
+                    if parent:
+                        add(event_entry(parent, mc.group("ev")), "inherited, run from", owner)
+            LAST_CREATES.setdefault(obj, set()).update(made_all)
+        return events, unknown
+
+    # Code that runs while the game draws can set the values that the menu conditions check (DRAW_SETS), and then a
+    # condition on such a value is no guarantee: its lines run, which can reach more code, which can set more. Start
+    # from nothing and repeat until nothing is added. Lines under a condition that still holds only while the own
+    # camera is off don't count: they run only while it is off.
+    for _ in range(20):
+        events, unknown_targets = traverse()
+        grew = False
+        for e in sorted({e for _, e, _, _ in events}):
+            live, fs = reach_parts(e)
+            grew |= note_menu_sets(live)
+            for f in fs:
+                grew |= note_menu_sets("\n".join(funcs[f][2]))
+            for name in set(CALL.findall(live)) - set(funcs):
+                for b in methods.get(name, ()):
+                    grew |= note_menu_sets("\n".join(b))
+        if not grew:
+            break
+    objects = set(obj_entries) | set(parents) | set(parents.values())
+
+    def dotted_for(fam):
+        """Names that code outside drawing reads through a receiver that can be this family: one of its names, or
+        anything that is not a known object name (other, a variable holding an instance, an array element)."""
+        out = set()
+        for name, recvs in dotted_by.items():
+            if any(r in fam or (r not in objects and r not in ("global",)) for r in recvs):
+                out.add(name)
+        return out
+
+    drawn_cache = {}
+    draw_bodies_cache = {}
+
+    def draw_bodies_of(fam, entry):
+        """The family's drawing code, this entry included, and the scripts it calls (they run in its scope)."""
+        key = (frozenset(fam), entry)
+        if key not in draw_bodies_cache:
+            ents = [e for o in fam for e in obj_entries.get(o, ())
+                    if OBJ_EVENT.match(e).group("ev").startswith("Draw_")]
+            if entry not in ents:
+                ents.append(entry)
+            called = set().union(*(set(CALL.findall(strip_strings(texts[e]))) for e in ents)) & set(funcs)
+            draw_bodies_cache[key] = [texts[e].split("\n") for e in ents] + \
+                [funcs[f][2] for f in sorted(closure(called))]
+        return draw_bodies_cache[key]
+    draw_escape_cache = {}
+
+    def drawing_escapes(name, fam, entry):
+        """A value kept in a variable that only drawing code reads can still reach the state through that drawing
+        code (for example a transition that later moves Kris to a position it stored)."""
+        key = (frozenset(fam), name, entry)
+        if key not in draw_escape_cache:
+            draw_escape_cache[key] = var_escapes({name}, draw_bodies_of(fam, entry), info, set(), scripts=scripts)
+        return draw_escape_cache[key]
+
+    def drawn_only(name, fam, entry):
+        """The family's logic sets `name` before reading it (overwritten_first), and its drawing code, this entry
+        included, does not carry it into the state either."""
+        key = (frozenset(fam), name, entry)
+        if key not in drawn_cache:
+            ents = [e for o in fam for e in obj_entries.get(o, ())]
+            logic_bodies = [texts[e].split("\n") for e in ents
+                            if e != entry and not OBJ_EVENT.match(e).group("ev").startswith("Draw_")]
+            derived = set()
+            ok = overwritten_first(name, logic_bodies, funcs) and \
+                not var_escapes({name}, draw_bodies_of(fam, entry), info, set(), derived, scripts=scripts)
+            # names that drawing code fills from it must not reach logic either (unless logic sets them first too)
+            fam_logic = set().union(*(logic.get(o, set()) for o in fam))
+            dot = dotted_for(fam)
+            for d in derived - {name}:
+                if d in dot or (d in fam_logic and not overwritten_first(d, logic_bodies, funcs)):
+                    ok = False
+                    break
+            drawn_cache[key] = ok
+        return drawn_cache[key]
+
+    method_reads = {}
+    for name, bodies in methods.items():
+        method_reads[name] = any(Body(b, (), info).scan().reads for b in bodies)
+
+    method_words = {name: set(WORD.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
+                    for name, bodies in methods.items()}
+    scripts = (funcs, words, calls, method_words)
+    entry_hits = {}
+
+    def hits_of(entry):
+        """The hits of one entry and its menu-only lines (the same for every object whose drawing code runs it)."""
+        if entry not in entry_hits:
+            b = Body(texts[entry].split("\n"), (), info).scan()
+            # a method (a function kept in a variable) that drawing code calls and whose body reads the camera: its
+            # effects are not followed, so the object counts as unsafe
+            called = closure(set(CALL.findall(strip_strings(texts[entry]))) & set(funcs))
+            script_calls = set().union(*(set(CALL.findall(strip_strings("\n".join(funcs[f][2])))) for f in called)) \
+                if called else set()
+            for n, line in enumerate(texts[entry].split("\n"), 1):
+                t = strip_strings(line)
+                for name in CALL.findall(t):
+                    if name in method_reads and method_reads[name] and name not in funcs:
+                        b.hits.append(("store", n, "call " + name, t.strip(), "method", False))
+            for name in sorted(script_calls):
+                if name in method_reads and method_reads[name] and name not in funcs:
+                    b.hits.append(("store", 0, "call " + name, "(in a script this code calls)", "method", False))
+            entry_hits[entry] = (b.hits, b.menu_lines)
+        return entry_hits[entry]
+
+    out = []
+    bodies_of = {}
+    kept = {}
+    dotted_cache = {}
+    for label, entry, owner, obj in events:
+        entry_found, menu_lines = hits_of(entry)
+        if not entry_found:
+            continue
+        fam = family(owner, parents, children)
+        fam_logic = set().union(*(logic.get(o, set()) for o in fam))
+        fk = frozenset(fam)
+        if fk not in dotted_cache:
+            dotted_cache[fk] = dotted_for(fam)
+        dotted = dotted_cache[fk]
+        hits = []
+        for kind, n, target, s, via, direct in entry_found:
+            what = classify(target, fam_logic, dotted)
+            if what == "only drawn" and drawing_escapes(_base(target), fam, entry):
+                what = "read by logic"      # drawing code itself turns it into state later
+            if n in menu_lines and what not in ("only drawn", "exit"):
+                what = "menu only"
+            elif what == "read by logic" and _base(target) not in dotted and drawn_only(_base(target), fam, entry):
+                what = "only drawn"
+            elif what == "read by logic":
+                key = (frozenset(fam), _base(target))
+                if key not in kept:
+                    if fk not in bodies_of:
+                        ents = [e for o in fam for e in obj_entries.get(o, ())]
+                        fs = closure(set().union(*(set(CALL.findall(strip_strings(texts[e]))) for e in ents)) & set(funcs)) if ents else set()
+                        bodies_of[fk] = [texts[e].split("\n") for e in ents] + [funcs[f][2] for f in sorted(fs)]
+                    kept[key] = not var_escapes({_base(target)}, bodies_of[fk], info, dotted, scripts=scripts)
+                if kept[key]:
+                    what = "kept in object"
+            hits.append((kind, n, what, s, via, direct))
+        out.append((label, entry, obj, hits))
+    for obj, why in sorted(unknown_targets.items()):
+        out.append(("(instances the analysis can't name, used while %s draws)" % obj, "", obj,
+                    [("store", 0, what, w, "", False) for what, w in why]))
+    return out, funcs, info
+
+
+DOT_READ = re.compile(r"(?:\b([A-Za-z_]\w*)|\])\s*\.\s*([A-Za-z_]\w*)")
+INHERITED = re.compile(r"\bevent_inherited\s*\(")
+
+
+METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*function\b")
+
+
+def method_bodies(texts):
+    """name -> list of bodies (lines) of every `name = function(...) { ... }` in any code entry (methods kept in
+    variables, which split_functions does not see)."""
+    out = defaultdict(list)
+    for text in texts.values():
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            m = METHOD_DEF.search(strip_strings(line))
+            if not m:
+                continue
+            ind = len(line) - len(line.lstrip(" "))
+            body = []
+            for l in lines[i + 1:]:
+                if l.strip() and (len(l) - len(l.lstrip(" "))) <= ind and l.strip() not in ("{",):
+                    if l.strip().startswith("}"):
+                        break
+                    break
+                body.append(l)
+            out[m.group(1)].append(body)
+    return out
+
+
+def user_events(text):
+    """(object or None, n) for every event_user(n): None for the drawing object itself, the object name inside
+    with (obj_X), and "?" inside a with-block over anything else."""
+    out, withs = set(), []
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
+            withs.pop()
+        m = re.match(r"^with\s*\((.*)\)\s*$", s)
+        if m:
+            t = instance_target(m.group(1))
+            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
+            continue
+        for k in re.findall(r"\bevent_user\s*\(\s*(\d+)\s*\)", s):
+            out.add((withs[-1][1] if withs else None, k))
+    return out
+
+
+def instance_target(expr):
+    """What with (...) or instance_destroy(...) applies to: an object name, None for the instance itself (self, id)
+    and "?" for an instance the code can't name (a variable, other, an expression)."""
+    e = unwrap(expr)
+    if re.fullmatch(r"obj_\w+", e):
+        return e
+    return None if e in ("self", "id", "") else "?"
+
+
+def destroyed_objects(text):
+    """The objects whose instances this code destroys: None for itself (instance_destroy(), also of self or id,
+    outside a with-block), the object named in with (obj_x) or instance_destroy(obj_x), and "?" for an instance
+    the code can't name, whose Destroy event can't be looked up."""
+    out, withs = set(), []
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
+            withs.pop()
+        m = re.match(r"^with\s*\((.*)\)\s*$", s)
+        if m:
+            t = instance_target(m.group(1))
+            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
+            continue
+        for name, args in call_args(s):
+            if name == "instance_destroy":
+                tgt = instance_target(split_top(args)[0])
+                out.add(withs[-1][1] if withs and tgt is None else tgt)
+    return out
+
+
+# where the object is among the arguments: instance_create (a script in the game), instance_create_depth and
+# instance_create_layer (a struct after it sets variables), instance_change
+CREATE_ARG = {"instance_create": 2, "instance_create_depth": 3, "instance_create_layer": 3, "instance_change": 0}
+
+
+def create_targets(text, params=(), wrappers=None):
+    """What the instance_create*() and instance_change() calls in this code make, and the calls to scripts that make
+    an instance of an object passed to them (wrappers: script -> those argument positions, see analyze()): object
+    names, "?" for an object the code can't name, and for an object that one of `params` names, its position (the
+    caller decides it)."""
+    wrappers = wrappers or {}
+    pindex = {}
+    for i, p in enumerate(params):
+        pindex[p] = i
+    for i in range(16):
+        pindex.setdefault("argument%d" % i, i)
+        pindex.setdefault("argument[%d]" % i, i)
+    out = set()
+    for name, args in call_args(strip_strings(text)):
+        positions = set(wrappers.get(name, ()))
+        if name in CREATE_ARG:
+            positions.add(CREATE_ARG[name])
+        if not positions:
+            if name.startswith("instance_create") and name not in wrappers:
+                out.add("?")    # a function the analysis doesn't know
+            continue
+        parts = split_top(args)
+        for k in sorted(positions):
+            a = re.sub(r"\s+", "", unwrap(parts[k])) if k < len(parts) else ""
+            if re.fullmatch(r"obj_\w+", a):
+                out.add(a)
+            elif a in pindex:
+                out.add(pindex[a])
+            else:
+                out.add("?")
+    return out
+
+
+def _base(target):
+    return re.split(r"[\s\[.]", target, 1)[0]
+
+
+def classify(target, logic, dotted):
+    if target in ("create", "destroy", "random", "exit", "camera") or target.startswith("call "):
+        return target
+    if target.startswith("global."):
+        return "global"
+    if writes_field(target):
+        return "other instance"
+    if ACCESSOR.search(target):
+        return "data structure"
+    base = _base(target)
+    if base in POSITION:
+        return "position"
+    if base in logic or base in dotted:
+        return "read by logic"
+    return "only drawn"
+
+
+HARMLESS = ("only drawn", "exit", "kept in object", "menu only")
+FIXABLE = ("global", "read by logic", "data structure")
+
+
+def decide(report, texts):
+    """(fixes, unsafe): fixes = {entry: set of line numbers whose right-hand side gets the shared camera},
+    unsafe = {object: [reasons]} for the objects that keep the own camera off while they exist. A line counts as
+    fixed only where wrap_line can rewrite it in `texts` (the code the patcher changes); a line it can't rewrite
+    keeps the own camera off for the object whose drawing code runs it, like any other hit. The patcher and
+    tools/scan_camera_draw.py both decide here."""
+    fixes = defaultdict(set)
+    unsafe = defaultdict(list)
+    for label, entry, obj, hits in report:
+        src = texts[entry].split("\n") if entry in texts else []
+        where = label.split(" ")[0]
+        where = where[len("gml_Object_"):] if where.startswith("gml_Object_") else label
+        for kind, n, what, s, via, direct in hits:
+            if what in HARMLESS:
+                continue
+            if kind == "store" and what in FIXABLE and direct and not via:
+                if 0 < n <= len(src) and wrap_line(src[n - 1]) is not None:
+                    fixes[entry].add(n)
+                    continue
+                unsafe[obj].append("store %s line %d (%s) could not be rewritten" % (what, n, where))
+                continue
+            unsafe[obj].append("%s %s line %d (%s%s)" % (kind, what, n, where, " via " + via if via else ""))
+
+    # dro_cam_unsafe() is checked once, in Pre-Draw: an object whose drawing code creates a listed object would bring
+    # it in after that check, so it is listed too (until nothing more is added)
+    def listed(o):
+        seen = set()
+        while o and o not in seen:
+            if o in unsafe:
+                return True
+            seen.add(o)
+            o = LAST_PARENTS.get(o)
+        return False
+    grew = True
+    while grew:
+        grew = False
+        for obj, made in sorted(LAST_CREATES.items()):
+            if obj in unsafe:
+                continue
+            hit = next((x for x in sorted(made) if listed(x)), None)
+            if hit:
+                unsafe[obj].append("its drawing code creates %s, which is on the list" % hit)
+                grew = True
+    return fixes, unsafe
+
+
+def wrap_line(line):
+    """`target op value; // note` -> `target op dro_cam_o(dro_cam_s() ? (value) : 0); // note`, keeping the
+    indentation and a comment at the end; None for anything but one plain assignment on the line. The line is read
+    with its strings blanked out (strip_strings keeps every other character in place), so a ; or = inside a string
+    does not count."""
+    code = line.rstrip()
+    plain = strip_strings(code)            # ends where a // comment starts
+    code, note = code[:len(plain)].rstrip(), code[len(plain):]
+    plain = plain.rstrip()
+    ind = len(code) - len(code.lstrip(" "))
+    m = match_assign(plain[ind:])
+    if not m or m.group("var") or not plain.endswith(";") or ";" in plain[:-1]:
+        return None
+    (ls, le), (os_, oe), (rs, re_) = m.span("lhs"), m.span("op"), m.span("rhs")
+    body = code[ind:]
+    return "%s%s %s %s%s%s;%s" % (code[:ind], body[ls:le], body[os_:oe], SAFE_OPEN, body[rs:re_], SAFE_CLOSE,
+                                  " " + note if note else "")
+
+
+def unsafe_gml(names):
+    """dro_cam_unsafe(): true while an object exists whose drawing code would carry the own view into the game
+    state (the list is computed by the patcher for this build)."""
+    lst = ", ".join('"%s"' % n for n in sorted(names))
+    return """
+// Generated by the patcher (patcher/camera_scan.py) for this build: the objects whose drawing code would carry the
+// own view into the game state. While one of them exists, camera=own keeps the shared view.
+function dro_cam_unsafe()
+{
+    if (!variable_global_exists("dro_cam_unsafe_list"))
+    {
+        global.dro_cam_unsafe_list = [];
+        var _names = [%s];
+        for (var _i = 0; _i < array_length(_names); _i++)
+        {
+            var _o = asset_get_index(_names[_i]);
+            if (_o >= 0)
+                array_push(global.dro_cam_unsafe_list, _o);
+        }
+    }
+    var _l = global.dro_cam_unsafe_list;
+    for (var _j = 0; _j < array_length(_l); _j++)
+    {
+        if (instance_exists(_l[_j]))
+            return true;
+    }
+    return false;
+}
+""" % lst
+
+
+UNSAFE_ALWAYS = """
+// Generated by the patcher: the own camera's analysis failed for this build, so camera=own keeps the shared view.
+function dro_cam_unsafe()
+{
+    return true;
+}
+"""
+
+
+def camera_rules(texts, parents=None):
+    """Applies the shared-camera fixes to texts in place and returns (GML to append to the module, note, unsafe)."""
+    report, _, _ = analyze(texts, parents)
+    fixes, unsafe = decide(report, texts)
+    fixed = 0
+    for entry, lines in fixes.items():
+        src = texts[entry].split("\n")
+        for n in sorted(lines):
+            src[n - 1] = wrap_line(src[n - 1])
+            fixed += 1
+        texts[entry] = "\n".join(src)
+    note = "%d lines read the shared camera, %d objects keep the own camera off while they exist" % (fixed, len(unsafe))
+    return unsafe_gml(unsafe.keys()), note, unsafe
+
+
+def load_folder(folder):
+    texts = {}
+    for f in sorted(os.listdir(folder)):
+        if f.endswith(".gml"):
+            with open(os.path.join(folder, f), encoding="utf-8", errors="replace") as fh:
+                texts[f[:-4]] = fh.read()
+    return texts
+
+
+def read_parents(path, strict=False):
+    """object -> parent, from the _object_parents.tsv that patcher/utmt/export_code.csx writes. strict (the patcher):
+    a missing, unreadable or empty file, or a line that is not object<TAB>parent, raises, so that a build without
+    the inheritance keeps the own camera off instead of trusting half an analysis. Otherwise (the CLI) such a file
+    gives what could be read."""
+    parents = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 2 and parts[0] and parts[1]:
+                    parents[parts[0]] = parts[1]
+                elif strict and line.strip():
+                    raise ValueError("%s: unexpected line %r" % (os.path.basename(path), line[:80]))
+    except (OSError, UnicodeDecodeError):
+        if strict:
+            raise
+    if strict and not parents:
+        raise ValueError("%s holds no object parents" % os.path.basename(path))
+    return parents

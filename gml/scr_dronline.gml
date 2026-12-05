@@ -35,6 +35,13 @@
 //                                              sends input for the local player (docs/agent-api.md). Never open to
 //                                              the network; any program on this PC can connect, so leave it off
 //                                              unless you use it
+//   arrows = 1 | 0                             (host/client) 1: an arrow at the edge of your screen points to every
+//                                              character out of your view (overworld only), your own labelled YOU
+//   camera = shared | own                      (host/client) own: in the overworld your screen follows your own
+//                                              character once it leaves the shared view; the game itself keeps the
+//                                              shared camera. Where the patcher can't show that the drawing code
+//                                              stores nothing from the own view, the screen stays shared
+//                                              (docs/DESIGN.md, "Players off screen")
 //   other_souls = 0.1                          (host/client) opacity of the other players' SOULs in battle on this screen,
 //                                              so they are not mistaken for your own: 0 = hidden, 1 = as in the game.
 //                                              Drawing only, the hearts still dodge and get hit on every machine
@@ -43,6 +50,11 @@
 //                                              every machine (sent in WELCOME); a client's own is only logged. Not
 //                                              in battles that are meant to be lost (story). The status line shows
 //                                              IMMORTAL SOUL while it is on
+//   leash = 0 | 1                              (host/client) 1: players 2 and 3 can't walk off the screen. The shared
+//                                              camera follows Kris: a step that would take their character further
+//                                              out of the view is taken back, and a character the view left behind
+//                                              (fully out of view for a second) is put next to Kris. Overworld only.
+//                                              Online the host's value applies on every machine (sent in WELCOME)
 // With no file (or mode=off) the game behaves exactly like the unpatched one.
 
 function dronline_init()
@@ -64,7 +76,11 @@ function dronline_init()
     global.dro_immortal_ini = 0;
     global.dro_immortal_want = false;   // asked for: immortal= here, or online the host's flag
     global.dro_immortal = false;        // on: asked for, and the hooks are in this build
+    global.dro_leash_ini = 0;
+    global.dro_leash = false;           // on: the host asked for it (online only, set when everybody is connected)
     global.dro_agent_tries = 0;
+    global.dro_arrows = 1;
+    global.dro_camera = "shared";
     global.dro_other_souls = 0.1;
     // Two copies on one PC share the save folder. With the environment variable DRONLINE_ROLE=<name>
     // (letters and digits, at most 16), a copy reads dronline_<name>.ini instead, if that file exists.
@@ -97,8 +113,11 @@ function dronline_init()
         global.dro_script_end = string_lower(ini_read_string("online", "script_end", "idle"));
         global.dro_srec_file = ini_read_string("online", "script_record", "");
         global.dro_agent_port = ini_read_real("online", "agent", 0);
+        global.dro_arrows = ini_read_real("online", "arrows", 1);
+        global.dro_camera = string_lower(ini_read_string("online", "camera", "shared"));
         global.dro_other_souls = clamp(ini_read_real("online", "other_souls", 0.1), 0, 1);
         global.dro_immortal_ini = (ini_read_real("online", "immortal", 0) != 0) ? 1 : 0;
+        global.dro_leash_ini = (ini_read_real("online", "leash", 0) != 0) ? 1 : 0;
         ini_close();
     }
     global.dro_on = (global.dro_mode != "off");
@@ -136,6 +155,22 @@ function dronline_init()
     global.dro_obj_bullet = asset_get_index("obj_collidebullet");
     global.dro_obj_solid = asset_get_index("obj_battlesolid");
     global.dro_obj_purple = asset_get_index("obj_purplecontrols");
+    global.dro_obj_kris = asset_get_index("obj_mainchara");
+    global.dro_obj_cater = asset_get_index("obj_caterpillarchara");
+    global.dro_obj_wall = asset_get_index("obj_solidblock");
+    global.dro_obj_clamper = asset_get_index("obj_camera_clamper");
+    global.dro_cam_moved = false;
+    global.dro_cam_pending = false;
+    global.dro_cam_handle = -1;
+    global.dro_cam_moved_room = -1;
+    global.dro_cam_room = -1;
+    global.dro_cam_x = 0;
+    global.dro_cam_y = 0;
+    global.dro_cam_vx = 0;
+    global.dro_cam_vy = 0;
+    global.dro_cam_sx = 0;
+    global.dro_cam_sy = 0;
+    global.dro_cam_depth = 0;
     if (!global.dro_on)
         return;
     if (global.dro_mode == "host" || global.dro_mode == "client")
@@ -148,8 +183,8 @@ function dronline_init()
             drnet_option("lag", global.dro_lag);
         if (global.dro_jitter > 0)
             drnet_option("jitter", global.dro_jitter);
-        // session flags: the host's go to every machine in WELCOME (bit 0: immortal SOUL)
-        drnet_option("session", global.dro_immortal_ini);
+        // session flags: the host's go to every machine in WELCOME (bit 0: immortal SOUL, bit 1: leash)
+        drnet_option("session", global.dro_immortal_ini + 2 * global.dro_leash_ini);
         if (!drnet_start(global.dro_mode == "host", global.dro_port, global.dro_players, global.dro_player, global.dro_delay))
         {
             var why = drnet_status();
@@ -396,6 +431,8 @@ function dronline_step()
         return false;
     dronline_agent_poll();
     global.dro_restarting = false;
+    dronline_cam_end();
+    global.dro_cam_moved = false;
     dronline_heart_unswap();
     for (var p = 0; p < 4; p++)
         global.dro_bits[p] = 0;
@@ -431,7 +468,8 @@ function dronline_step()
             var _sf = drnet_session();
             global.dro_immortal_want = (_sf >= 0) && ((_sf & 1) != 0);
             global.dro_immortal = global.dro_immortal_want && dro_immortal_hooked();
-            drnet_log("connected at frame " + string(global.dro_frame) + " after " + string(global.dro_wait) + " frames frozen, immortal SOUL " + (global.dro_immortal ? "on" : "off"));
+            global.dro_leash = (_sf >= 0) && ((_sf & 2) != 0);
+            drnet_log("connected at frame " + string(global.dro_frame) + " after " + string(global.dro_wait) + " frames frozen, immortal SOUL " + (global.dro_immortal ? "on" : "off") + ", leash " + (global.dro_leash ? "on" : "off"));
         }
         global.dro_bits[global.dro_player] = mine;
     }
@@ -471,6 +509,7 @@ function dronline_step()
         }
     }
     dronline_apply_bits();
+    dronline_leash();
     if (global.dro_net && (global.dro_frame % 300) == 0 && global.dro_frame > 0)
         drnet_log("frame " + string(global.dro_frame) + " room " + room_get_name(room) + " desync " + string(global.dro_desync) + " ping " + string(round(drnet_ping())) + " delay " + string(drnet_delay()) + " wait " + string_format(drnet_wait(), 1, 1));
     // Game End closes the hash log, and DELTARUNE fires Game End when it restarts itself at chapter start. The
@@ -614,6 +653,393 @@ function dronline_draw()
     draw_text(4, 4, txt);
     draw_set_alpha(1);
     draw_set_color(c_white);
+    if (global.dro_net && global.dro_arrows)
+        dronline_draw_arrows();
+}
+
+// ---- where the other players are: own camera and arrows (overworld) ----
+// Drawing only, like the own SOUL: nothing here changes game state or uses the shared random numbers, so every
+// machine may draw something different. Only reads: no instances, no game variables written.
+
+// True in the overworld while the players walk freely: not in a battle, menu, textbox or cutscene.
+function dronline_walking()
+{
+    if (variable_global_exists("fighting") && global.fighting)
+        return false;
+    if (variable_global_exists("interact") && global.interact != 0)
+        return false;
+    return true;
+}
+
+// True when the character is shown the way the mod requires before it lets a player steer it: visible, not
+// transparent, not in a scripted pose. In climbing sections the mod hides the party members and hands control to
+// other objects, so a hidden one is nobody's character.
+function dronline_shown(c)
+{
+    return c != noone && c.visible && c.image_alpha != 0 && !(variable_instance_exists(c, "fun") && c.fun);
+}
+
+// The instance player p walks with in the overworld, or noone. Player 1 is Kris (obj_mainchara). In the Local
+// Multiplayer mod players 2 and 3 steer a party member: the obj_caterpillarchara whose `controls` is 1 or 2.
+function dronline_chara(p)
+{
+    if (p == 1)
+    {
+        if (global.dro_obj_kris < 0 || !instance_exists(global.dro_obj_kris))
+            return noone;
+        return instance_find(global.dro_obj_kris, 0);
+    }
+    if (global.dro_obj_cater < 0)   // with (-1) would mean "with self"
+        return noone;
+    var found = noone;
+    with (global.dro_obj_cater)
+    {
+        if (variable_instance_exists(id, "controls") && controls == p - 1)
+            found = id;
+    }
+    return found;
+}
+
+// ---- leash (leash=1, off by default; the host's value applies): players 2 and 3 stay on the screen ----
+// The shared camera follows Kris (player 1), and the Local Multiplayer mod lets players 2 and 3 walk anywhere, also
+// off the screen, where nobody sees their character, not even its own player. With the leash, a step that takes such
+// a character further out of the view is taken back, and a character that the view left behind (fully out of view
+// for a second, because Kris walked on) is put next to Kris, where it would stand when following him. This is game
+// logic: it changes positions, so it must be the same on every machine. It reads only the shared camera and the
+// positions, once per frame at the start of obj_time's Begin Step (dronline_step), in the overworld only (no battle,
+// menu, textbox or cutscene), and the host decides whether it is on (session flags, bit 1).
+function dronline_leash()
+{
+    if (!global.dro_leash || !global.dro_net || global.dro_connecting || global.dro_obj_cater < 0)
+        return;
+    var cam = view_camera[0];
+    if (cam == -1)
+        return;
+    var walking = dronline_walking();
+    var vx = camera_get_view_x(cam);
+    var vy = camera_get_view_y(cam);
+    var vw = camera_get_view_width(cam);
+    var vh = camera_get_view_height(cam);
+    var kris = dronline_chara(1);
+    with (global.dro_obj_cater)
+    {
+        if (variable_instance_exists(id, "controls") && controls >= 1)
+        {
+            if (!variable_instance_exists(id, "dro_leash_room"))
+            {
+                dro_leash_room = -1;
+                dro_leash_out = 0;
+                dro_leash_x = x;
+                dro_leash_y = y;
+            }
+            var shown = visible && image_alpha != 0 && !(variable_instance_exists(id, "fun") && fun);
+            if (walking && shown && dro_leash_room == room && vw > 0 && vh > 0)
+            {
+                // a step outwards past an edge is taken back, on that axis only; steps back in are free. One axis
+                // back and the other not is a place where the character never stood: it is kept only if no wall is
+                // there, otherwise the whole step is taken back.
+                var bx = (bbox_left < vx && x < dro_leash_x) || (bbox_right > vx + vw && x > dro_leash_x);
+                var by = (bbox_top < vy && y < dro_leash_y) || (bbox_bottom > vy + vh && y > dro_leash_y);
+                if (bx != by && global.dro_obj_wall >= 0
+                    && place_meeting(bx ? dro_leash_x : x, by ? dro_leash_y : y, global.dro_obj_wall))
+                {
+                    bx = true;
+                    by = true;
+                }
+                if (bx)
+                    x = dro_leash_x;
+                if (by)
+                    y = dro_leash_y;
+                // left behind by the view: after a second fully out of it, next to Kris
+                if (bbox_right < vx || bbox_left > vx + vw || bbox_bottom < vy || bbox_top > vy + vh)
+                    dro_leash_out++;
+                else
+                    dro_leash_out = 0;
+                if (dro_leash_out >= 30 && kris != noone)
+                {
+                    x = kris.x - (variable_instance_exists(id, "halign") ? halign : 0);
+                    y = kris.y - (variable_instance_exists(id, "valign") ? valign : 0);
+                    dro_leash_out = 0;
+                }
+            }
+            else
+            {
+                dro_leash_out = 0;
+            }
+            dro_leash_room = room;
+            dro_leash_x = x;
+            dro_leash_y = y;
+        }
+    }
+}
+
+// The view this machine shows: the shared camera, or the own camera rendered by dronline_cam_begin this frame.
+function dronline_view_x()
+{
+    var cam = view_camera[0];
+    if (global.dro_cam_moved && room == global.dro_cam_moved_room && cam == global.dro_cam_handle)
+        return global.dro_cam_vx;
+    return (cam != -1) ? camera_get_view_x(cam) : 0;
+}
+
+function dronline_view_y()
+{
+    var cam = view_camera[0];
+    if (global.dro_cam_moved && room == global.dro_cam_moved_room && cam == global.dro_cam_handle)
+        return global.dro_cam_vy;
+    return (cam != -1) ? camera_get_view_y(cam) : 0;
+}
+
+// Draw GUI: one arrow at the screen edge for every player whose character is out of view. That includes your own:
+// the shared camera follows Kris, and the mod lets players 2 and 3 walk off screen, so the arrow labelled YOU is
+// often the one you need.
+function dronline_draw_arrows()
+{
+    if (global.dro_connecting || !dronline_walking())
+        return;
+    var cam = view_camera[0];
+    if (cam == -1)
+        return;
+    var vx = dronline_view_x();
+    var vy = dronline_view_y();
+    var vw = camera_get_view_width(cam);
+    var vh = camera_get_view_height(cam);
+    var gw = display_get_gui_width();
+    var gh = display_get_gui_height();
+    var s = max(1, gw / 640);
+    var m = 14 * s;
+    if (vw <= 0 || vh <= 0 || gw <= m * 4 || gh <= m * 4)
+        return;
+    // the draw settings are put back afterwards, since game code may measure text with the font that is set
+    var old_font = draw_get_font();
+    var old_col = draw_get_color();
+    var old_alpha = draw_get_alpha();
+    var old_ha = draw_get_halign();
+    var old_va = draw_get_valign();
+    var fnt = asset_get_index("fnt_main");
+    if (fnt >= 0 && font_exists(fnt))
+        draw_set_font(fnt);
+    draw_set_halign(fa_center);
+    draw_set_valign(fa_middle);
+    // the players in the game now: F1 to F3 can change their number after the session started
+    var np = (variable_global_exists("playeramount") && is_numeric(global.playeramount)) ? clamp(global.playeramount, 1, 3) : global.dro_players;
+    for (var p = 1; p <= np; p++)
+    {
+        var c = dronline_chara(p);
+        if (!dronline_shown(c))
+            continue;
+        var cx = (c.sprite_index != -1) ? (c.bbox_left + c.bbox_right) / 2 : c.x;
+        var cy = (c.sprite_index != -1) ? (c.bbox_top + c.bbox_bottom) / 2 : c.y;
+        if (cx >= vx && cx <= vx + vw && cy >= vy && cy <= vy + vh)
+            continue;
+        // from the middle of the screen towards the character, stopped at the edge
+        var dx = (cx - vx) * gw / vw - gw / 2;
+        var dy = (cy - vy) * gh / vh - gh / 2;
+        var t = min((abs(dx) > 0) ? (gw / 2 - m) / abs(dx) : 1000000, (abs(dy) > 0) ? (gh / 2 - m) / abs(dy) : 1000000);
+        var ax = gw / 2 + dx * t;
+        var ay = gh / 2 + dy * t;
+        var ang = point_direction(0, 0, dx, dy);
+        var len = 20 * s;
+        var half = 9 * s;
+        var bx = ax - lengthdir_x(len, ang);
+        var by = ay - lengthdir_y(len, ang);
+        // a black arrow 3 px larger all round, then the white one
+        var o = 3 * s;
+        var obx = bx - lengthdir_x(o, ang);
+        var oby = by - lengthdir_y(o, ang);
+        draw_set_alpha(0.9);
+        draw_set_color(c_black);
+        draw_triangle(ax + lengthdir_x(o * 1.6, ang), ay + lengthdir_y(o * 1.6, ang), obx + lengthdir_x(half + o * 1.6, ang + 90), oby + lengthdir_y(half + o * 1.6, ang + 90), obx + lengthdir_x(half + o * 1.6, ang - 90), oby + lengthdir_y(half + o * 1.6, ang - 90), false);
+        draw_set_color(c_white);
+        draw_triangle(ax, ay, bx + lengthdir_x(half, ang + 90), by + lengthdir_y(half, ang + 90), bx + lengthdir_x(half, ang - 90), by + lengthdir_y(half, ang - 90), false);
+        // the label behind the arrow, in the game's font with a black outline
+        var label = (p == global.dro_player) ? "YOU" : ("P" + string(p));
+        var lw = string_width(label) * s;
+        var lh = string_height(label) * s;
+        var back = o + 4 * s + (abs(lengthdir_x(1, ang)) * lw + abs(lengthdir_y(1, ang)) * lh) / 2;
+        var tx = bx - lengthdir_x(back, ang);
+        var ty = by - lengthdir_y(back, ang);
+        draw_set_color(c_black);
+        for (var k = 0; k < 8; k++)
+            draw_text_transformed(tx + lengthdir_x(2 * s, k * 45), ty + lengthdir_y(2 * s, k * 45), label, s, s, 0);
+        draw_set_color(c_white);
+        draw_text_transformed(tx, ty, label, s, s, 0);
+    }
+    draw_set_font(old_font);
+    draw_set_color(old_col);
+    draw_set_alpha(old_alpha);
+    draw_set_halign(old_ha);
+    draw_set_valign(old_va);
+}
+
+// Own camera (camera=own), DRAFT. Pre-Draw of obj_time (hooked by the patcher): while the local character is
+// out of the shared view, move the view so that it follows the local character, only for drawing. Post-Draw
+// (dronline_cam_end) puts the shared camera back before anything else runs, so every Step, Alarm and script
+// reads the shared camera on every machine. Draw events in between read the own camera: a Draw event that
+// stores something computed from the camera would make the machines differ (docs/DESIGN.md, "Own camera").
+function dronline_cam_begin()
+{
+    if (!variable_global_exists("dro_mode"))
+        return;
+    // recover first if a previous draw ended without Post-Draw, then drop the previous frame's GUI snapshot
+    dronline_cam_end();
+    global.dro_cam_moved = false;
+    global.dro_cam_depth = 0;
+    if (!global.dro_net || global.dro_connecting || global.dro_camera != "own")
+        return;
+    // the shared camera follows player 1 anyway, and with the leash on every character stays on the shared screen
+    if (global.dro_player == 1 || !dronline_walking() || global.dro_leash)
+    {
+        global.dro_cam_room = -1;
+        return;
+    }
+    var c = dronline_chara(global.dro_player);
+    if (!dronline_shown(c) || dro_cam_unsafe())
+    {
+        // dro_cam_unsafe() (generated by the patcher): an object exists whose drawing code would carry the own view
+        // into the game state, so this machine shows the shared view while it is there
+        global.dro_cam_room = -1;
+        return;
+    }
+    var cam = view_camera[0];
+    if (cam == -1)
+        return;
+    // a camera that follows an instance (the game does this in dash and platforming sections) is moved by the engine
+    // itself, possibly after this event, so putting the shared position back could undo that move here only
+    var tgt = camera_get_view_target(cam);
+    if (tgt != -1 && tgt != noone)
+    {
+        global.dro_cam_room = -1;
+        return;
+    }
+    var sx = camera_get_view_x(cam);
+    var sy = camera_get_view_y(cam);
+    var vw = camera_get_view_width(cam);
+    var vh = camera_get_view_height(cam);
+    if (vw <= 0 || vh <= 0)
+        return;
+    var cx = (c.sprite_index != -1) ? (c.bbox_left + c.bbox_right) / 2 : c.x;
+    var cy = (c.sprite_index != -1) ? (c.bbox_top + c.bbox_bottom) / 2 : c.y;
+    // the shared view while the own character is at least m px inside it; otherwise the view moves just as far as it
+    // must to keep the character m px inside, so it follows smoothly
+    var m = 40;
+    var tx = clamp(sx, cx + m - vw, cx - m);
+    var ty = clamp(sy, cy + m - vh, cy - m);
+    var follow = (tx != sx || ty != sy);
+    // the game limits Kris's camera to the room and to the camera clamper he stands in (obj_mainchara's End Step); the
+    // own view keeps to the ones the own character stands in, so it never shows what the game keeps off screen
+    var lc = 0;
+    var rc = max(0, room_width - vw);
+    var uc = 0;
+    var dc = max(0, room_height - vh);
+    if (global.dro_obj_clamper >= 0)
+    {
+        var cl = noone;
+        var clo = global.dro_obj_clamper;
+        with (c)
+            cl = instance_place(x, y, clo);
+        if (cl != noone)
+        {
+            if (cl.xmin != -4)
+                lc = cl.xmin;
+            if (cl.xmax != -4)
+                rc = cl.xmax;
+            if (cl.ymin != -4)
+                uc = cl.ymin;
+            if (cl.ymax != -4)
+                dc = cl.ymax;
+        }
+    }
+    rc = max(lc, rc);
+    dc = max(uc, dc);
+    if (follow)
+    {
+        tx = clamp(tx, lc, rc);
+        ty = clamp(ty, uc, dc);
+    }
+    // glide there; jump on a new room or after a cutscene
+    if (global.dro_cam_room != room)
+    {
+        global.dro_cam_x = sx;
+        global.dro_cam_y = sy;
+        global.dro_cam_room = room;
+    }
+    global.dro_cam_x += (tx - global.dro_cam_x) * 0.2;
+    global.dro_cam_y += (ty - global.dro_cam_y) * 0.2;
+    if (abs(tx - global.dro_cam_x) < 1)
+        global.dro_cam_x = tx;
+    if (abs(ty - global.dro_cam_y) < 1)
+        global.dro_cam_y = ty;
+    // the glide itself stays inside that clamper too. The game's camera does not glide into a clamper either: it is
+    // inside at once when Kris walks into one. So a glide that would start outside (the shared view keeps to Kris's
+    // clamper, which can be another one) starts at the clamper's edge, and on the way back the view goes straight to
+    // the shared one where the glide would leave the clamper.
+    if (follow)
+    {
+        global.dro_cam_x = clamp(global.dro_cam_x, lc, rc);
+        global.dro_cam_y = clamp(global.dro_cam_y, uc, dc);
+    }
+    else if (global.dro_cam_x < lc || global.dro_cam_x > rc || global.dro_cam_y < uc || global.dro_cam_y > dc)
+    {
+        global.dro_cam_x = sx;
+        global.dro_cam_y = sy;
+    }
+    var rx = round(global.dro_cam_x);
+    var ry = round(global.dro_cam_y);
+    if (rx == round(sx) && ry == round(sy))
+        return;
+    global.dro_cam_sx = sx;
+    global.dro_cam_sy = sy;
+    global.dro_cam_vx = rx;
+    global.dro_cam_vy = ry;
+    global.dro_cam_handle = cam;
+    global.dro_cam_moved_room = room;
+    camera_set_view_pos(cam, rx, ry);
+    global.dro_cam_pending = true;
+    global.dro_cam_moved = true;
+}
+
+// The drawing code that the patcher found to store a value computed from the camera reads the shared camera instead:
+// it becomes dro_cam_o(dro_cam_s() ? (value) : 0). dro_cam_s() puts the shared position back for that expression and
+// dro_cam_o() the own view again, so the stored value is the same on every machine while the drawing around it
+// still uses the own view. Such expressions can nest (the value calls a script that creates an instance whose Create
+// event has one too), so only the outermost dro_cam_o() puts the own view back. Outside the own view (no move
+// pending) the view stays as it is.
+function dro_cam_moved_here()
+{
+    return variable_global_exists("dro_cam_pending") && global.dro_cam_pending
+        && view_camera[0] == global.dro_cam_handle && room == global.dro_cam_moved_room;
+}
+
+function dro_cam_s()
+{
+    if (!variable_global_exists("dro_cam_depth"))
+        global.dro_cam_depth = 0;
+    global.dro_cam_depth++;
+    if (dro_cam_moved_here())
+        camera_set_view_pos(global.dro_cam_handle, global.dro_cam_sx, global.dro_cam_sy);
+    return true;
+}
+
+function dro_cam_o(v)
+{
+    if (variable_global_exists("dro_cam_depth") && global.dro_cam_depth > 0)
+        global.dro_cam_depth--;
+    if (variable_global_exists("dro_cam_depth") && global.dro_cam_depth == 0 && dro_cam_moved_here())
+        camera_set_view_pos(global.dro_cam_handle, global.dro_cam_vx, global.dro_cam_vy);
+    return v;
+}
+
+// Post-Draw of obj_time (hooked by the patcher, and called defensively at Begin Step / Pre-Draw): the shared
+// camera again, exactly where the game left it. Single-use and bound to the camera handle and room moved in
+// Pre-Draw; dro_cam_moved (dro_cam_vx/vy) stays valid until the next Begin Step / Pre-Draw for Draw GUI arrows.
+function dronline_cam_end()
+{
+    if (!variable_global_exists("dro_mode") || !global.dro_cam_pending)
+        return;
+    global.dro_cam_pending = false;
+    if (global.dro_cam_handle != -1 && view_camera[0] == global.dro_cam_handle && room == global.dro_cam_moved_room)
+        camera_set_view_pos(global.dro_cam_handle, global.dro_cam_sx, global.dro_cam_sy);
 }
 
 // The waiting screen (dronline_wait), in the game's own fonts: "Waiting for the Other Player" and what this machine

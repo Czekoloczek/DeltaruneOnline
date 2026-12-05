@@ -3,11 +3,17 @@
 The GML snippets below are written for these tests and only imitate the shape of the game's code;
 nothing from the game or the mod is stored here. Run: python3 -m unittest discover -s tests -v
 """
+import contextlib
 import copy
+import io
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patcher"))
 import dronline_patch as dp  # noqa: E402
@@ -221,6 +227,531 @@ class HeartHooks(unittest.TestCase):
         self.assertIn("function dro_heart_collide_p1(_dro_b)", dp.HEART_OFF)
 
 
+class CameraRules(unittest.TestCase):
+    """patcher/camera_scan.py on made-up code shaped like the decompiler's output (not the game's code)."""
+
+    def rules(self, texts, parents=None):
+        texts = dict(texts)
+        gml, note, unsafe = dp.camera_scan.camera_rules(texts, parents or {})
+        return texts, gml, unsafe
+
+    def test_global_from_the_camera_reads_the_shared_camera(self):
+        t, gml, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "global.spot = (x + 12) - camerax();\ndraw_self();"})
+        self.assertIn("global.spot = dro_cam_o(dro_cam_s() ? ((x + 12) - camerax()) : 0);",
+                      t["gml_Object_obj_a_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+        self.assertIn("function dro_cam_unsafe()", gml)
+
+    def test_variable_that_logic_turns_into_an_instance_is_fixed(self):
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_m_Draw_0": "xx = camerax();\ndraw_text(xx + 10, 20, \"menu\");",
+            "gml_Object_obj_m_Step_0": "if (open)\n{\n    instance_create(xx + 30, 60, obj_box);\n}",
+        })
+        self.assertIn("xx = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_m_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+
+    def test_variable_kept_in_its_object_stays_as_it_is(self):
+        src = "fade_target = camerax() / 640;\ndraw_set_alpha(fade);"
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_b_Draw_77": src,
+            "gml_Object_obj_b_Step_0": "fade += (fade_target - fade) * 0.1;\nglobal.window_scale = 2;",
+        })
+        self.assertEqual(t["gml_Object_obj_b_Draw_77"], src)
+        self.assertEqual(dict(unsafe), {})
+
+    def test_position_from_the_camera_keeps_the_own_camera_off(self):
+        t, gml, unsafe = self.rules({"gml_Object_obj_hud_Draw_0": "x = camerax() + 20;\ndraw_self();"})
+        self.assertIn("obj_hud", unsafe)
+        self.assertIn('"obj_hud"', gml)
+
+    def test_camera_move_and_value_through_a_local_keep_it_off(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_round_Draw_76": "camera_set_view_pos(view_camera[0], round(camerax()), round(cameray()));",
+            "gml_Object_obj_loc_Draw_0": "var _cx = camerax();\nglobal.left = _cx;",
+        })
+        self.assertIn("obj_round", unsafe)
+        self.assertIn("obj_loc", unsafe)
+
+    def test_culling_that_changes_state_keeps_it_off(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_cull_Draw_0":
+                                   "if (x < (camerax() - 40))\n{\n    exit;\n}\nsiner += 1;\nif (random(10) < 1)\n{\n    instance_create(x, y, obj_spark);\n}"})
+        self.assertIn("obj_cull", unsafe)
+
+    def test_code_that_runs_only_in_a_menu_is_harmless(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_menu_Draw_0":
+                                   "if (global.menuno == 1)\n{\n    instance_create(camerax() + 30, cameray() + 60, obj_box);\n}"})
+        self.assertEqual(dict(unsafe), {})
+
+    def test_else_branch_of_a_menu_condition_still_counts(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_menu2_Draw_0":
+                                   "if (global.menuno == 1)\n{\n    a = 1;\n}\nelse\n{\n    instance_create(camerax(), 0, obj_box);\n}"})
+        self.assertIn("obj_menu2", unsafe)
+
+    def test_child_logic_counts_for_a_parent_draw_event(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_parent_Draw_0": "spot = camerax();",
+            "gml_Object_obj_child_Step_0": "x = spot;",
+        }, {"obj_child": "obj_parent"})
+        self.assertEqual(dict(unsafe), {}, "a direct read is fixed, inherited or not")
+        t, _, _ = self.rules({
+            "gml_Object_obj_parent_Draw_0": "spot = camerax();",
+            "gml_Object_obj_child_Step_0": "x = spot;",
+        }, {"obj_child": "obj_parent"})
+        self.assertIn("dro_cam_s()", t["gml_Object_obj_parent_Draw_0"])
+
+    def test_assignment_in_a_with_block_writes_another_instance(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_w_Draw_0":
+                                   "with (obj_chart)\n{\n    camx = camerax();\n}"})
+        self.assertIn("obj_w", unsafe)
+
+    def test_create_event_of_an_instance_made_while_drawing_counts(self):
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_spell_Draw_0": "instance_create(x, y, obj_num);",
+            "gml_Object_obj_num_Create_0": "xx = camerax();",
+            "gml_Object_obj_num_Draw_0": "x = xx + 600;\ndraw_self();",
+        })
+        self.assertIn("xx = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_num_Create_0"])
+        self.assertEqual(dict(unsafe), {})
+
+    def test_variable_that_logic_sets_before_reading_is_only_drawn(self):
+        src = "xx = camerax();\ndraw_text(xx + 10, 20, \"panel\");"
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_p_Draw_0": src,
+            "gml_Object_obj_p_Step_0": "xx = camerax();\nif (open)\n{\n    instance_create(xx + 30, 60, obj_box);\n}",
+        })
+        self.assertEqual(t["gml_Object_obj_p_Draw_0"], src, "the Step sets xx itself before it reads it")
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_local_reassigned_in_a_branch_keeps_its_camera_value(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_par_Draw_76":
+                                   "var cx = camerax();\nif (instance_exists(obj_cam))\n{\n    cx = obj_cam.x;\n}\nx = cx * 0.5;"})
+        self.assertIn("obj_par", unsafe)
+
+    def test_drawing_code_that_turns_a_drawn_value_into_state_counts(self):
+        t, _, unsafe = self.rules({"gml_Object_obj_tr_Draw_0":
+                                   "remx = camerax();\nif (timer == 26)\n{\n    obj_mainchara.x = remx;\n}"})
+        self.assertIn("remx = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_tr_Draw_0"])
+
+    def test_menu_number_zero_is_not_a_menu(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_m0_Draw_0":
+                                   "if (global.menuno == 0)\n{\n    instance_create(camerax(), 0, obj_box);\n}"})
+        self.assertIn("obj_m0", unsafe, "menuno is 0 after every room change while the party walks")
+
+    def test_interact_value_set_while_drawing_is_not_a_menu(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_scare_Draw_0": "global.interact = 1;",
+            "gml_Object_obj_i1_Draw_0": "if (global.interact == 1)\n{\n    instance_create(camerax(), 0, obj_box);\n}",
+        })
+        self.assertIn("obj_i1", unsafe)
+
+    def test_method_called_while_drawing_that_reads_the_camera_counts(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_boulder_Step_0": "with (instance_create(x, y, obj_mk))\n{\n    draw_func = function()\n    {\n        if (y > (cameray() + 480))\n        {\n            instance_destroy();\n        }\n    };\n}",
+            "gml_Object_obj_mk_Draw_0": "draw_func();",
+        })
+        self.assertIn("obj_mk", unsafe)
+
+    def test_user_event_run_through_a_with_block_is_the_target_s(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",
+            "gml_Object_obj_sun_Other_10": "x = camerax() + 320;",
+        })
+        self.assertIn("obj_layers", unsafe)
+
+    def test_effect_decided_by_a_camera_condition_in_the_same_expression_counts(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_g_Draw_0": "wob = (camerax() > 100) ? random(10) : 0;"})
+        self.assertIn("obj_g", unsafe)
+
+    def test_a_value_derived_while_drawing_that_logic_reads_counts(self):
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_d_Draw_0": "camx = camerax();\nhalf = camx / 2;",
+            "gml_Object_obj_d_Step_0": "camx = 0;\nif (half > 100)\n{\n    x += 1;\n}",
+        })
+        self.assertTrue("dro_cam_s()" in t["gml_Object_obj_d_Draw_0"] or "obj_d" in unsafe)
+
+    def test_a_collision_event_is_logic(self):
+        t, _, _ = self.rules({
+            "gml_Object_obj_c_Draw_0": "spot = camerax();",
+            "gml_Object_obj_c_Collision_obj_wall": "x = spot;",
+        })
+        self.assertIn("dro_cam_s()", t["gml_Object_obj_c_Draw_0"])
+
+    def test_a_script_that_answers_under_a_camera_condition_is_a_camera_read(self):
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_on": "function scr_on()\n{\n    if (x < camerax())\n    {\n        return false;\n    }\n    return true;\n}",
+            "gml_Object_obj_e_Draw_0": "if (!scr_on())\n{\n    instance_destroy();\n}",
+        })
+        self.assertIn("obj_e", unsafe)
+
+    def test_a_with_block_over_a_camera_expression_is_a_camera_condition(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_wc_Draw_0":
+                                   "with (collision_point(camerax(), 0, obj_box, false, true))\n{\n    instance_destroy();\n}"})
+        self.assertIn("obj_wc", unsafe)
+
+    def test_user_event_of_an_unknown_instance_while_drawing_counts(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_u_Draw_0": "with (target)\n{\n    event_user(10);\n}"})
+        self.assertIn("obj_u", unsafe)
+
+    def test_creation_inside_a_script_called_while_drawing_counts(self):
+        t, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_spawn": "function scr_spawn()\n{\n    instance_create(0, 0, obj_fx);\n}",
+            "gml_Object_obj_s_Draw_0": "scr_spawn();",
+            "gml_Object_obj_fx_Create_0": "x = camerax();",
+        })
+        self.assertIn("obj_s", unsafe)
+
+    def test_drawing_code_that_creates_a_listed_object_is_listed(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_legend_Draw_0": "w = instance_create(10, 185, obj_hud);",
+            "gml_Object_obj_hud_Draw_0": "x = camerax() + 20;",
+        })
+        self.assertIn("obj_hud", unsafe)
+        self.assertIn("obj_legend", unsafe, "obj_hud would appear after the Pre-Draw check")
+
+    def test_destroy_event_run_by_drawing_code_counts(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_sw_Draw_0": "if (hp <= 0)\n{\n    instance_destroy();\n}",
+            "gml_Object_obj_sw_Destroy_0": "instance_create(camerax() + 320, 0, obj_respawn);",
+        })
+        self.assertIn("obj_sw", unsafe)
+
+    def test_struct_from_a_helper_built_over_several_lines_counts(self):
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_cam": "function scr_cam()\n{\n    var c = \n    {\n        x: camera_get_view_x(view_camera[0]),\n        y: 0\n    };\n    return c;\n}",
+            "gml_Object_obj_st_Draw_0": "var cam = scr_cam();\nhp = cam.x;\nx = hp;",
+        })
+        self.assertIn("obj_st", unsafe)
+
+    def test_helper_returning_a_flag_set_under_a_camera_condition_counts(self):
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_off": "function scr_off(arg0)\n{\n    _off = 0;\n    if (x > (camerax() + arg0))\n    {\n        _off = 1;\n    }\n    return _off;\n}",
+            "gml_Object_obj_of_Draw_0": "if (scr_off(40))\n{\n    instance_destroy();\n}",
+        })
+        self.assertIn("obj_of", unsafe)
+
+    def test_an_alarm_set_from_the_camera_counts(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_al_Draw_0": "if (x < camerax())\n{\n    alarm[0] = 10;\n}"})
+        self.assertIn("obj_al", unsafe)
+
+    def test_a_comment_does_not_hide_the_rest_of_an_entry(self):
+        t, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_apply": "function scr_apply()\n{\n    x = spot;\n}",
+            "gml_Object_obj_cm_Draw_0": "spot = camerax(); // where the view starts\nscr_apply();",
+        })
+        self.assertIn("spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0); // where the view starts",
+                      t["gml_Object_obj_cm_Draw_0"], "the script after the comment moves the instance with it")
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_script_that_returns_a_drawn_value_carries_it(self):
+        t, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_spot": "function scr_spot()\n{\n    var s = spot + 4;\n    return s;\n}",
+            "gml_Object_obj_rs_Draw_0": "spot = camerax();",
+            "gml_Object_obj_rs_Step_0": "x = scr_spot();",
+        })
+        self.assertIn("spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_rs_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_camera_value_in_the_target_keeps_it_off(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_slot_Draw_0": "global.slots[floor(camerax() / 40)] = 1;",
+            "gml_Object_obj_pick_Draw_0": "var inst = instance_position(camerax() + 20, 0, obj_box);\ninst.lit = 1;",
+            "gml_Object_obj_list_Draw_0": "var near = [collision_point(camerax(), 0, obj_box, false, true)];\nnear[0].lit = 1;",
+        })
+        for obj in ("obj_slot", "obj_pick", "obj_list"):
+            self.assertIn(obj, unsafe)
+
+    def test_a_write_into_a_data_structure_is_not_local(self):
+        t, _, unsafe = self.rules({"gml_Object_obj_ds_Draw_0": "var m = global.marks;\nm[? \"view\"] = camerax();"})
+        self.assertIn("m[? \"view\"] = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_ds_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+
+    def test_obj_time_s_own_drawing_code_counts_except_after_the_restore(self):
+        _, _, unsafe = self.rules({"gml_Object_obj_time_Draw_0": "x = camerax();"})
+        self.assertIn("obj_time", unsafe)
+        src = "x = camerax();"
+        t, _, unsafe = self.rules({"gml_Object_obj_time_Draw_77": src})
+        self.assertEqual(dict(unsafe), {}, "dronline_cam_end() comes first in obj_time's Post-Draw")
+        self.assertEqual(t["gml_Object_obj_time_Draw_77"], src)
+
+    def test_create_events_of_instances_made_by_create_events_count(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_top_Draw_0": "instance_create(0, 0, obj_mid);",
+            "gml_Object_obj_mid_Create_0": "instance_create(0, 0, obj_low);",
+            "gml_Object_obj_low_Create_0": "x = camerax();",
+        })
+        self.assertIn("obj_top", unsafe)
+
+    def test_a_parent_event_run_through_event_inherited_counts(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_kid_Draw_0": "event_user(0);",
+            "gml_Object_obj_kid_Other_10": "event_inherited();\nimage_index = 1;",
+            "gml_Object_obj_base_Other_10": "x = camerax();",
+        }, {"obj_kid": "obj_base"})
+        self.assertIn("obj_kid", unsafe)
+
+    def test_a_line_the_patcher_cannot_rewrite_lists_the_drawing_object(self):
+        texts = {
+            "gml_Object_obj_maker_Draw_0": "instance_create(0, 0, obj_made);",
+            "gml_Object_obj_made_Create_0": "global.spawn_x = camerax();",
+        }
+        with mock.patch.object(dp.camera_scan, "wrap_line", return_value=None):
+            t, _, unsafe = self.rules(texts)
+        self.assertIn("obj_maker", unsafe, "obj_made does not exist yet when Pre-Draw checks the list")
+        self.assertEqual(t, texts)
+
+    CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "scan_camera_draw.py")
+
+    def run_cli(self, files, parents="obj_v\tobj_base\n", *flags, check=True):
+        """tools/scan_camera_draw.py on a folder with these .gml files (and _object_parents.tsv unless None)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name + ".gml"), "w", encoding="utf-8") as f:
+                    f.write(text + "\n")
+            if parents is not None:
+                with open(os.path.join(tmp, "_object_parents.tsv"), "w", encoding="utf-8") as f:
+                    f.write(parents)
+            return subprocess.run([sys.executable, self.CLI, tmp] + list(flags), capture_output=True, text=True,
+                                  check=check)
+
+    def test_the_cli_reports_what_the_patcher_does(self):
+        out = self.run_cli({"gml_Object_obj_v_Draw_0": "global.spot = camerax(); // view origin\nx = cameray();"}).stdout
+        self.assertRegex(out, r"fix\s+store\s+1\b")
+        self.assertRegex(out, r"unsafe\s+store\s+2\b")
+        self.assertNotIn("PARTIAL", out)
+        t, _, unsafe = self.rules({"gml_Object_obj_v_Draw_0": "global.spot = camerax(); // view origin\nx = cameray();"})
+        self.assertIn("global.spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0); // view origin",
+                      t["gml_Object_obj_v_Draw_0"])
+        self.assertIn("obj_v", unsafe)
+
+    def test_the_cli_needs_the_object_parents_like_the_patcher(self):
+        files = {"gml_Object_obj_v_Draw_0": "global.spot = camerax();"}
+        for parents in (None, "", "obj_v obj_base\n"):
+            r = self.run_cli(files, parents, check=False)
+            self.assertNotEqual(r.returncode, 0, repr(parents))
+            self.assertNotRegex(r.stdout, r"fix\s+store", "the patcher would fix nothing: the own camera stays off")
+            self.assertIn("object parents", r.stderr)
+        out = self.run_cli(files, None, "--partial").stdout
+        self.assertRegex(out, r"fix\s+store\s+1\b")
+        self.assertIn("PARTIAL ANALYSIS", out)
+        self.assertIn("not the patcher's decision", out)
+
+    def test_the_cli_counts_an_unsafe_hit_on_a_fixed_line(self):
+        out = self.run_cli({"gml_Object_obj_v_Draw_0": "global.spot = (camerax() > 100) ? random(10) : 0;"}).stdout
+        self.assertRegex(out, r"fix\s+store\s+1\b")
+        self.assertRegex(out, r"unsafe\s+branch\s+1\b")
+        self.assertIn("1 lines fixed, 1 with an unsafe hit", out)
+        self.assertIn("1 objects keep the own camera off", out)
+
+    def test_a_menu_condition_counts_only_where_the_whole_condition_guarantees_it(self):
+        body = "if (%s)\n{\n    instance_create(camerax(), 0, obj_box);\n}"
+        for cond in ("(global.menuno == 1) == false", "!(global.menuno == 1)", "ready || global.menuno == 1",
+                     "ready or global.menuno == 1", "(global.menuno == 1) ? false : true", "global.menuno != 1",
+                     "global.interact == 0"):
+            _, _, unsafe = self.rules({"gml_Object_obj_nm_Draw_0": body % cond})
+            self.assertIn("obj_nm", unsafe, cond)
+        for cond in ("global.menuno == 1", "((global.menuno == 1))", "ready && global.menuno == 1",
+                     "global.interact == 5 && ready", "ready and global.fighting", "global.menuno >= 1"):
+            _, _, unsafe = self.rules({"gml_Object_obj_nm_Draw_0": body % cond})
+            self.assertEqual(dict(unsafe), {}, cond)
+
+    def test_a_menu_value_that_drawing_code_sets_is_no_guarantee(self):
+        body = {"gml_Object_obj_mn_Draw_0": "if (global.menuno == 1)\n{\n    instance_create(camerax(), 0, obj_box);\n}"}
+        cases = {
+            "a Draw event": {"gml_Object_obj_open_Draw_0": "global.menuno = 1;"},
+            "a script it calls": {"gml_GlobalScript_scr_open": "function scr_open()\n{\n    global.menuno = 1;\n}",
+                                  "gml_Object_obj_open_Draw_0": "scr_open();"},
+            "a user event it runs": {"gml_Object_obj_open_Draw_0": "event_user(0);",
+                                     "gml_Object_obj_open_Other_10": "global.menuno += 1;"},
+            "the Create event of an instance it makes": {"gml_Object_obj_open_Draw_0": "instance_create(0, 0, obj_m);",
+                                                         "gml_Object_obj_m_Create_0": "global.menuno = choice;"},
+        }
+        for how, extra in cases.items():
+            _, _, unsafe = self.rules(dict(body, **extra))
+            self.assertIn("obj_mn", unsafe, how)
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_i1_Draw_0": "if (global.fighting == 1)\n{\n    instance_create(camerax(), 0, obj_box);\n}",
+            "gml_Object_obj_talk_Draw_0": "event_user(2);",
+            "gml_Object_obj_talk_Other_12": "global.fighting = 1;",
+        })
+        self.assertIn("obj_i1", unsafe)
+        for how, extra in {
+            "logic, before Pre-Draw": {"gml_Object_obj_open_Step_0": "global.menuno = 1;"},
+            "drawing code that runs only while the menu is open already":
+                {"gml_Object_obj_open_Draw_0": "if (global.menuno == 1)\n{\n    global.menuno = 2;\n}"},
+            "drawing code that closes it": {"gml_Object_obj_open_Draw_0": "global.menuno = 0;"},
+        }.items():
+            _, _, unsafe = self.rules(dict(body, **extra))
+            self.assertEqual(dict(unsafe), {}, how)
+
+    def test_a_helper_that_returns_a_new_instance_changes_state(self):
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_spawn_at": "function scr_spawn_at(arg0)\n{\n    return instance_create_layer(arg0, 0, \"Actors\", obj_spawn);\n}",
+            "gml_Object_obj_sp_Draw_0": "scr_spawn_at(camerax());",
+        })
+        self.assertIn("obj_sp", unsafe)
+
+    def test_a_camera_move_that_uses_a_drawn_value_counts(self):
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_pan_Draw_0": "spot = camerax();",
+            "gml_Object_obj_pan_Step_0": "camera_set_view_pos(view_camera[0], spot, 0);",
+        })
+        self.assertIn("spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_pan_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+        src = "spot = camerax();"
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_pan_Draw_0": src,
+            "gml_Object_obj_pan_Step_0": "camera_set_view_pos(view_camera[0], 100, 0);\nif (spot > 0)\n{\n    fade = 1;\n}",
+        })
+        self.assertEqual(t["gml_Object_obj_pan_Draw_0"], src, "a camera move that does not use it")
+        self.assertEqual(dict(unsafe), {})
+
+    def test_events_run_for_an_object_s_instances_run_its_children_s_versions(self):
+        parents = {"obj_kid": "obj_base"}
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_layers_Draw_0": "with (obj_base)\n{\n    event_user(0);\n}",
+            "gml_Object_obj_base_Other_10": "image_index = 0;",
+            "gml_Object_obj_kid_Other_10": "x = camerax();",
+        }, parents)
+        self.assertIn("obj_layers", unsafe)
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_base_Draw_0": "event_user(1);",
+            "gml_Object_obj_kid_Other_11": "x = camerax();",
+        }, parents)
+        self.assertIn("obj_base", unsafe, "the instance drawing can be a child")
+        for code in ("instance_destroy(obj_base);", "with (obj_base)\n{\n    instance_destroy();\n}"):
+            _, _, unsafe = self.rules({
+                "gml_Object_obj_k_Draw_0": code,
+                "gml_Object_obj_kid_Destroy_0": "instance_create(camerax(), 0, obj_respawn);",
+            }, parents)
+            self.assertIn("obj_k", unsafe, code)
+
+    def test_destroying_an_instance_the_analysis_can_not_name_counts(self):
+        for code in ("instance_destroy(victim);", "with (victim)\n{\n    instance_destroy();\n}",
+                     "with (obj_a)\n{\n    instance_destroy(other);\n}"):
+            _, _, unsafe = self.rules({"gml_Object_obj_kill_Draw_0": code})
+            self.assertIn("obj_kill", unsafe, code)
+        for code in ("instance_destroy();", "instance_destroy(id);", "instance_destroy(self, false);",
+                     "with (obj_fx)\n{\n    instance_destroy();\n}"):
+            _, _, unsafe = self.rules({"gml_Object_obj_kill_Draw_0": code})
+            self.assertEqual(dict(unsafe), {}, code)
+
+    def test_the_created_object_is_read_from_its_argument(self):
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_lay_Draw_0": "instance_create_layer(0, 0, \"Actors\", obj_spawn, { related: obj_marker });",
+            "gml_Object_obj_spawn_Create_0": "x = camerax();",
+        })
+        self.assertIn("obj_lay", unsafe)
+        for code in ("instance_create_depth(0, 0, depth, spawn_kind);", "w = instance_create(0, 0, choose(obj_a, obj_b));"):
+            _, _, unsafe = self.rules({"gml_Object_obj_lay_Draw_0": code})
+            self.assertIn("obj_lay", unsafe, code)
+
+    def test_a_script_that_creates_what_its_caller_passes_is_resolved_where_it_is_called(self):
+        scripts = {
+            "gml_GlobalScript_instance_create": "function instance_create(arg0, arg1, arg2)\n{\n    var myinstance = instance_create_depth(arg0, arg1, object_get_depth(arg2), arg2);\n    return myinstance;\n}",
+            "gml_GlobalScript_scr_bullet": "function scr_bullet(arg0, arg1)\n{\n    return instance_create(x, y, arg1);\n}",
+            "gml_Object_obj_fxa_Create_0": "x = camerax();",
+            "gml_Object_obj_fxb_Create_0": "image_index = 1;",
+        }
+        _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_ga_Draw_0="scr_bullet(4, obj_fxa);"))
+        self.assertIn("obj_ga", unsafe)
+        _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_gb_Draw_0="scr_bullet(4, obj_fxb);"))
+        self.assertEqual(dict(unsafe), {}, "the other object's Create event is not this call's")
+
+    def test_a_parents_file_that_could_not_be_written_does_not_stop_the_build(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(dp.export_check("PARENTS_FAIL disk full\nEXPORT_OK 3 entries, failed 0\n"), 3)
+        self.assertIn("warning: PARENTS_FAIL disk full", err.getvalue())
+
+    def test_assignments_are_read_without_backtracking(self):
+        cs = dp.camera_scan
+        self.assertIsNone(cs.match_assign("A[" + "][" * 50000))
+        self.assertIsNone(cs.match_assign("A.A[" + "][" * 50000))
+        m = cs.match_assign("a[b[c]][d] += 2;")
+        self.assertEqual((m.group("lhs"), m.group("op"), m.group("rhs")), ("a[b[c]][d]", "+=", "2"))
+        self.assertEqual(cs.match_assign("var k = i == 1;").group("rhs"), "i == 1")
+        self.assertIsNone(cs.match_assign("a == b"))
+        self.assertIsNone(cs.match_assign("scr_go(1);"))
+
+    def run_patch(self, analysis_fails=False, parents=True):
+        """patch() on made-up entries, with UndertaleModTool replaced: the module it writes for import."""
+        def fake_utmt(utmt, data, scripts, out=None, env_extra=None):
+            if isinstance(scripts, str) and scripts.endswith("export_code.csx"):
+                code = env_extra["UTMT_OUT"]
+                for name, text in {dp.HOOK_STEP: "global.time += 1;", dp.HOOK_GUI: "draw_set_alpha(1);",
+                                   "gml_Object_obj_hud_Draw_0": "x = camerax() + 20;"}.items():
+                    with open(os.path.join(code, name + ".gml"), "w", encoding="utf-8") as f:
+                        f.write(text + "\n")
+                if parents:
+                    with open(os.path.join(code, "_object_parents.tsv"), "w", encoding="utf-8") as f:
+                        f.write("obj_hud\tobj_ui\n")
+                return "EXPORT_OK 3 entries, failed 0\n"
+            return "EXT_OK\nIMPORT_OK\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            dll = os.path.join(tmp, "drnet.dll")
+            open(dll, "wb").close()
+            os.makedirs(os.path.join(tmp, "out"))
+            a = types.SimpleNamespace(utmt="UndertaleModCli.dll", data=os.path.join(tmp, "data.win"),
+                                      out=os.path.join(tmp, "out", "data.win"), dll=dll)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(dp, "run_utmt", fake_utmt))
+                if analysis_fails:
+                    stack.enter_context(mock.patch.object(dp.camera_scan, "camera_rules",
+                                                          side_effect=RuntimeError("made-up failure")))
+                printed = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                dp.patch(a, os.path.join(tmp, "work"))
+            with open(os.path.join(tmp, "work", "import", dp.MODULE_NAME + ".gml"), encoding="utf-8") as f:
+                return f.read(), printed.getvalue()
+
+    def test_a_failed_analysis_keeps_the_own_camera_off(self):
+        module, printed = self.run_patch(analysis_fails=True)
+        self.assertIn(dp.camera_scan.UNSAFE_ALWAYS.strip(), module)
+        self.assertEqual(module.count("function dro_cam_unsafe()"), 1)
+        self.assertIn("analysis failed (RuntimeError: made-up failure)", printed)
+
+    def test_a_missing_inheritance_file_keeps_the_own_camera_off(self):
+        module, printed = self.run_patch(parents=False)
+        self.assertIn(dp.camera_scan.UNSAFE_ALWAYS.strip(), module)
+        self.assertIn("analysis failed", printed)
+
+    def test_the_patcher_appends_the_generated_list(self):
+        module, printed = self.run_patch()
+        self.assertIn('var _names = ["obj_hud"];', module)
+        self.assertNotIn(dp.camera_scan.UNSAFE_ALWAYS.strip(), module)
+        self.assertIn("own camera: 0 lines read the shared camera, 1 objects keep the own camera off", printed)
+
+    def test_module_has_the_helpers_and_not_the_generated_list(self):
+        with open(dp.MODULE, encoding="utf-8") as f:
+            module = f.read()
+        for name in ("dro_cam_s", "dro_cam_o"):
+            self.assertIn("function %s(" % name, module)
+        # nested wrappers: only the outermost dro_cam_o() puts the own view back
+        cam_o = module[module.index("function dro_cam_o("):]
+        cam_o = cam_o[:cam_o.index("\n}\n")]
+        self.assertIn("global.dro_cam_depth--", cam_o)
+        self.assertIn("global.dro_cam_depth == 0", cam_o)
+        self.assertIn("dro_cam_unsafe()", module)
+        self.assertNotIn("function dro_cam_unsafe", module, "the patcher appends it; a second one would clash")
+
+
+class CameraHooks(unittest.TestCase):
+    def test_creates_missing_events(self):
+        t = {}
+        dp.camera_hooks(t)
+        self.assertEqual(t[dp.HOOK_PREDRAW], "dronline_cam_begin();\n")
+        self.assertEqual(t[dp.HOOK_POSTDRAW], "dronline_cam_end();\n")
+
+    def test_goes_before_existing_code(self):
+        # an exit in the existing event must not skip moving or restoring the shared camera
+        t = {
+            dp.HOOK_PREDRAW: "if (skip)\n    exit;\nshadow_draw();\n",
+            dp.HOOK_POSTDRAW: "if (a)\n    exit;\ndraw_x();\n",
+        }
+        dp.camera_hooks(t)
+        self.assertTrue(t[dp.HOOK_PREDRAW].startswith("dronline_cam_begin();\n"))
+        self.assertTrue(t[dp.HOOK_PREDRAW].endswith("shadow_draw();\n"))
+        self.assertTrue(t[dp.HOOK_POSTDRAW].startswith("dronline_cam_end();\n"))
+        self.assertTrue(t[dp.HOOK_POSTDRAW].endswith("draw_x();\n"))
 # Made-up scripts in the shape the decompiler prints (a // comment after the arguments), not the game's code.
 def script(name, args="", body="    global.hp[1] -= 1;\n"):
     return "function %s(%s) //gml_Script_%s\n{\n%s}\n" % (name, args, name, body)
