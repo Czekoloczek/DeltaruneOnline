@@ -580,6 +580,141 @@ class CameraRules(unittest.TestCase):
         })
         self.assertEqual(dict(unsafe), {})
 
+    def test_an_instance_variable_named_like_a_parameter_holds_a_function(self):
+        # only a bare arg1 is the parameter of the function it is in: self.arg1 and obj_mk.arg1 are variables
+        scr = {"gml_GlobalScript_scr_cam": "function scr_cam()\n{\n    return camerax();\n}"}
+        for create in ({"gml_Object_obj_mk_Create_0": "self.arg1 = scr_cam;"},
+                       {"gml_Object_obj_ctl_Create_0": "obj_mk.arg1 = scr_cam;"}):
+            _, _, unsafe = self.rules(dict(scr, gml_Object_obj_mk_Draw_0="self.arg1();", **create))
+            self.assertIn("obj_mk", unsafe, create)
+
+    def test_a_call_through_a_variable_changes_state_like_the_function_in_it(self):
+        # spawn = scr_spawn_at: spawn(camerax()) makes an instance where the camera is, as scr_spawn_at(camerax())
+        # does; with a number written out it doesn't depend on the camera
+        at = {"gml_GlobalScript_scr_spawn_at":
+              "function scr_spawn_at(arg0)\n{\n    instance_create(arg0, 0, obj_box);\n}"}
+        method = "spawn = function(arg0)\n{\n    instance_create(arg0, 0, obj_box);\n};"
+        for how, create in (("a script in a variable", "spawn = scr_spawn_at;"), ("a method", method)):
+            for draw, listed in (("spawn(camerax() + 320);", True),
+                                 ("if (camerax() > 100)\n{\n    spawn(100);\n}", True),
+                                 ("spawn(100);", False)):
+                _, _, unsafe = self.rules(dict(at, gml_Object_obj_mk_Create_0=create, gml_Object_obj_mk_Draw_0=draw))
+                self.assertEqual("obj_mk" in unsafe, listed, how + ": " + draw)
+
+    def test_a_function_made_for_another_instance_sets_that_instance_s_variables(self):
+        # the lines of a function run for the instance it is bound to: f = scr_kill in one that method() binds to
+        # obj_b sets obj_b's f, in one bound to an instance the analysis can't name any instance's, and in one bound
+        # to the instance that makes it (self) obj_a's own
+        kill = {"gml_GlobalScript_scr_kill": "function scr_kill()\n{\n    instance_destroy();\n}",
+                "gml_Object_obj_b_Destroy_0": "instance_create(camerax() + 320, 0, obj_respawn);",
+                "gml_Object_obj_b_Draw_0": "f();"}
+        for create, listed in (("arm = method(obj_b, function()\n{\n    f = scr_kill;\n});", True),
+                               ("scr_later(method(obj_b, function()\n{\n    f = scr_kill;\n}));", True),
+                               ("arm = method(target, function()\n{\n    f = scr_kill;\n});", True),
+                               ("arm = method(self, function()\n{\n    f = scr_kill;\n});", False)):
+            _, _, unsafe = self.rules(dict(kill, gml_Object_obj_a_Create_0=create))
+            self.assertEqual("obj_b" in unsafe, listed, create)
+
+    def test_a_comment_after_a_with_line_keeps_the_block_the_target_s(self):
+        # f = scr_kill inside with (obj_b) // ... sets obj_b's f, so obj_b's f() destroys obj_b
+        reads = "instance_create(camerax() + 320, 0, obj_respawn);"
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_kill": "function scr_kill()\n{\n    instance_destroy();\n}",
+            "gml_Object_obj_a_Create_0": "with (obj_b) // the box\n{\n    f = scr_kill;\n}",
+            "gml_Object_obj_b_Draw_0": "f();", "gml_Object_obj_b_Destroy_0": reads})
+        self.assertIn("obj_b", unsafe)
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_layers_Draw_0": "with (obj_sun) // the sun layer\n{\n    event_user(0);\n}",
+            "gml_Object_obj_sun_Other_10": "x = camerax() + 320;"})
+        self.assertIn("obj_layers", unsafe)
+
+    def test_a_call_through_an_instance_reads_its_variable_not_the_script(self):
+        # self.scr_tick() calls the function in the instance's variable scr_tick, also where a script has that name;
+        # a bare scr_tick() calls the script
+        tick = {"gml_GlobalScript_scr_tick": "function scr_tick()\n{\n    image_index = 1;\n}"}
+        for how, texts in (
+            ("a method that moves the camera", {
+                "gml_Object_obj_mk_Create_0":
+                    "self.scr_tick = function()\n{\n    camera_set_view_pos(view_camera[0], 0, 0);\n};"}),
+            ("a method that destroys its instance", {
+                "gml_Object_obj_mk_Create_0": "self.scr_tick = function()\n{\n    instance_destroy();\n};",
+                "gml_Object_obj_mk_Destroy_0": "instance_create(camerax() + 320, 0, obj_respawn);"}),
+        ):
+            for draw, listed in (("self.scr_tick();", True), ("scr_tick();", False)):
+                _, _, unsafe = self.rules(dict(tick, gml_Object_obj_mk_Draw_0=draw, **texts))
+                self.assertEqual("obj_mk" in unsafe, listed, how + ": " + draw)
+
+    def test_a_local_variable_is_the_function_s_inside_a_with_block_too(self):
+        # var f = ...; with (obj_b) f(); calls the local f, not obj_b's variable f: a script runs for its caller
+        # (obj_b there), a function bound to obj_a (method(self, ...), or made by obj_a's line) for obj_a
+        kill = {"gml_GlobalScript_scr_kill": "function scr_kill()\n{\n    instance_destroy();\n}"}
+        reads = "instance_create(camerax() + 320, 0, obj_respawn);"
+        for value, destroyed in (("scr_kill", "obj_b"), ("method(self, scr_kill)", "obj_a"),
+                                 ("function()\n{\n    instance_destroy();\n}", "obj_a")):
+            for where in ("obj_a", "obj_b"):
+                _, _, unsafe = self.rules(dict(kill, **{
+                    "gml_Object_obj_a_Draw_0": "var f = %s;\nwith (obj_b)\n{\n    f();\n}" % value,
+                    "gml_Object_%s_Destroy_0" % where: reads}))
+                self.assertEqual("obj_a" in unsafe, where == destroyed, "%s, Destroy of %s" % (value, where))
+
+    def test_a_call_whose_arguments_go_on_over_lines_is_read_whole(self):
+        reads = "x = camerax() + 320;"
+        _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "instance_destroy(\n    obj_b);",
+                                   "gml_Object_obj_b_Destroy_0": reads})
+        self.assertIn("obj_a", unsafe, "it destroys obj_b, not its own instance")
+        _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "event_user(\n    1);",
+                                   "gml_Object_obj_a_Other_10": reads, "gml_Object_obj_a_Other_11": "image_index = 1;"})
+        self.assertEqual(dict(unsafe), {}, "it runs user event 1, not any of them")
+        _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "event_user(1\n    + 1);",
+                                   "gml_Object_obj_a_Other_11": "image_index = 1;", "gml_Object_obj_a_Other_12": reads})
+        self.assertIn("obj_a", unsafe, "1 + 1 is no number written out, so it can be any user event")
+
+    def test_a_run_of_obj_time_s_pre_or_post_draw_lists_the_drawing_object(self):
+        # the patcher's calls there move the view to the own camera or back: in the middle of drawing, or after the
+        # restore in Post-Draw, so that it stays on the own camera into the next step
+        for call in ("event_perform(ev_draw, ev_draw_post);", "event_perform(ev_draw, ev_draw_pre);",
+                     "event_perform(8, 76);", "event_perform(ev_draw,\n        ev_draw_pre);",
+                     "event_perform(ev_draw, k);"):
+            _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "with (obj_time)\n{\n    %s\n}" % call})
+            self.assertIn("obj_a", unsafe, call)
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_a_Draw_0": "with (obj_tick)\n{\n    event_perform(ev_draw, ev_draw_pre);\n}"},
+            {"obj_tick": "obj_time"})
+        self.assertIn("obj_a", unsafe, "a child of obj_time runs the Pre-Draw it inherits")
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_a_Draw_0": "with (obj_time)\n{\n    event_perform(ev_draw, ev_draw_normal);\n}"})
+        self.assertEqual(dict(unsafe), {}, "obj_time's own drawing code, which is read for obj_time anyway")
+
+    def test_a_function_declared_by_name_in_an_event_is_the_instance_s(self):
+        # function name() {...} in an object's event: the instance keeps it in its variable, bound to no instance,
+        # so it runs for its caller
+        reads = "instance_create(camerax() + 320, 0, obj_respawn);"
+
+        def rules(create, **more):
+            return self.rules(dict({"gml_Object_obj_mk_Create_0": create, "gml_Object_obj_mk_Draw_0": "shake();"},
+                                   **more))[2]
+        self.assertIn("obj_mk", rules("function shake()\n{\n    camera_set_view_pos(view_camera[0], 0, 0);\n}"))
+        self.assertEqual(dict(rules("function shake()\n{\n    image_index = 1;\n}")), {},
+                         "a function that leaves the camera alone")
+        self.assertIn("obj_mk", rules("function shake()\n{\n    instance_destroy();\n}",
+                                      gml_Object_obj_mk_Destroy_0=reads))
+        for where, listed in (("obj_c", True), ("obj_mk", False)):
+            _, _, unsafe = self.rules({
+                "gml_Object_obj_mk_Create_0": "function pop()\n{\n    instance_destroy();\n}\nobj_c.f = pop;",
+                "gml_Object_obj_c_Draw_0": "f();", "gml_Object_%s_Destroy_0" % where: reads})
+            self.assertEqual("obj_c" in unsafe, listed, "given to obj_c, it destroys obj_c: Destroy of " + where)
+
+    def test_a_parameter_list_over_several_lines_keeps_the_function_whole(self):
+        # a default value can go on over lines (a struct): the function is still read, and its body to the end
+        sig = "(arg0 = \n{\n    x: 0\n})"
+        move = "{\n    camera_set_view_pos(view_camera[0], arg0.x, 0);\n}"
+        _, _, unsafe = self.rules({"gml_GlobalScript_scr_pan": "function scr_pan%s\n%s" % (sig, move),
+                                   "gml_Object_obj_mk_Draw_0": "scr_pan();"})
+        self.assertIn("obj_mk", unsafe, "a script")
+        _, _, unsafe = self.rules({"gml_Object_obj_ctl_Create_0": "pan = function%s\n%s;" % (sig, move),
+                                   "gml_Object_obj_mk_Draw_0": "pan();"})
+        self.assertIn("obj_mk", unsafe, "a method")
+
     def test_drawing_code_that_gives_the_view_another_camera_counts(self):
         # the restore in Post-Draw writes only to the camera that the view still shows: one switched away from while
         # the own view is on would keep the own position, and the game could switch back to it
