@@ -509,15 +509,17 @@ even its own player. There are three answers, and each can be turned on or off:
   left behind (fully out of view for 30 frames, because Kris walked on) is put where it would stand when following
   Kris: Kris's position minus its `halign`/`valign`, as the mod's own follow code does. It runs once per frame at
   the start of obj_time's Begin Step (`dronline_leash` in `dronline_step`, after this frame's input is in place),
-  only while the players walk freely (no battle, menu, textbox or cutscene) and only for a character that is shown.
-  It reads only the shared camera, positions, the room and two globals, so it changes positions the same way on
-  every machine. The host decides: `leash` goes into the session flags (bit 1, next to the immortal SOUL in bit 0)
-  that `WELCOME` carries, so drnet.dll needs no change, and the `data.win` check makes sure every machine runs the
-  same code. A step taken back on one axis only puts the character where it never stood: that place is kept only
-  if no wall (`obj_solidblock` or one of its children) is there, otherwise the whole step is taken back, to where
-  the character stood one frame earlier. While a player pushes against the edge, the character is drawn up to one step past it. Tried with two
-  copies on one PC: player 2 stopped at the left edge of the view, and when Kris walked away it came back next to
-  him after a second; no desync.
+  only while the players walk freely (no battle, menu, textbox or cutscene: `global.fighting`, `global.interact`,
+  and an open menu, `global.menuno` above 0, on its own; `dronline_walking`, the same check as the own camera's) and
+  only for a character that is shown. It reads only the shared camera, positions, the room and those three globals,
+  so it changes positions the same way on every machine. The host decides: `leash` goes into the session flags
+  (bit 1, next to the immortal SOUL in bit 0) that `WELCOME` carries, so drnet.dll needs no change, and the
+  `data.win` check makes sure every machine runs the same code. A step taken back on one axis only puts the
+  character where it never stood: that place is kept only if no wall (`obj_solidblock` or one of its children) is
+  there, otherwise the whole step is taken back, to where the character stood one frame earlier. While a player
+  pushes against the edge, the character is drawn up to one step past it. Tried with two copies on one PC: player 2
+  stopped at the left edge of the view, and when Kris walked away it came back next to him after a second; no
+  desync.
 - **Own camera** (`camera=own`, default `shared`; drawing only): in the overworld, once the own character gets
   closer than 40 px to an edge of the shared view, each machine moves its view just as far as it must to keep the
   character that far inside, so it follows smoothly, within the room and within the camera clamper the character
@@ -527,48 +529,53 @@ even its own player. There are three answers, and each can be turned on or off:
   be another one) starts at its edge, and on the way back the view goes straight to the shared one where the glide
   would leave the clamper. With the leash on it stays shared, since every character stays on the shared screen
   then, and so it does in a battle, a textbox or a cutscene (`global.fighting`, `global.interact`) and while a menu
-  is open (`global.menuno` above 0, checked on its own, since the analysis below relies on it). The own
-  view exists only while the game draws: obj_time's Pre-Draw moves the view (`dronline_cam_begin`; the game itself
-  moves the view in Pre-Draw for its sun shadows, and obj_time has no Pre-Draw in Chapter 5, so the importer
-  creates one; a created event would replace one that obj_time inherits, so where obj_time has a parent it calls
-  `event_inherited()` after the hook) and obj_time's Post-Draw puts the shared position back (`dronline_cam_end`,
-  also called defensively at the start of the next Begin Step). A camera that follows an instance (the game sets
-  one with `camera_set_view_target` in its dash and platforming sections) is moved by the engine itself, maybe after
-  Pre-Draw, so the own view stays shared while one is set. So it does while the own character is hidden: in climbing
-  sections the mod hides the party members and gives the players other objects to steer. There is still one view, so every Draw event runs once
-  per frame. (A real
-  split screen would run every Draw event twice per frame: about 400 of Chapter 5's 979 Draw events change
-  variables and some call `random()`.)
+  is open (`global.menuno` above 0, checked on its own, since the analysis below relies on it; `dronline_walking`,
+  which the leash uses too). The own view exists only while the game draws: obj_time's Pre-Draw moves the view
+  (`dronline_cam_begin`; the game itself moves the view in Pre-Draw for its sun shadows, and obj_time has no
+  Pre-Draw in Chapter 5, so the importer creates one; a created event would replace one that obj_time inherits, so
+  where obj_time has a parent it calls `event_inherited()` after the hook) and obj_time's Post-Draw puts the shared
+  position back (`dronline_cam_end`, also called defensively at the start of the next Begin Step), into the camera
+  it moved and only while the view still shows that one: its handle could be another camera's by then. Drawing
+  code that gives the view another camera keeps the own camera off (below), since the camera it switched away from
+  would keep the own position. A camera that follows an instance (the game sets one with `camera_set_view_target`
+  in its dash and platforming sections) is moved by the engine itself, maybe after Pre-Draw, so the own view stays
+  shared while one is set. So it does while the own character is hidden: in climbing sections the mod hides the
+  party members and gives the players other objects to steer. There is still one view, so every Draw event runs
+  once per frame. (A real split screen would run every Draw event twice per frame: about 400 of Chapter 5's 979
+  Draw events change variables and some call `random()`.)
 
-  **The risk** is the drawing code itself: every Draw Begin, Draw and Draw End event, the other objects' Pre-Draw
-  and Post-Draw events, and the user events and scripts they run read the own view, and some of them store what
-  they compute into the game state. `patcher/camera_scan.py` finds those at build time (its docstring has the
-  rules; `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the
-  patcher makes; like the patcher it needs the object parents, and `--partial` runs without them, which is then not
-  the patcher's decision) and the patcher acts on each. obj_time's own drawing code counts too, except its Post-Draw, where
-  the restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the
-  user events it runs (also through `with (obj_x)` blocks), the Destroy and Clean Up events of instances it
-  destroys, the Create events of instances it creates (and their parents'), a parent's event run through
-  `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
-  runs for the instance it is called for, so one called inside `with (obj_x)` runs its user events and
-  `instance_destroy()` for `obj_x`, and one called in the parentheses, as in `with (scr_pick())`, for the
-  instance that runs the `with`. What runs for the instances of an object runs for its children's too, each in
-  its own version of the event. The object an instance is created from is read from its argument
-  (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through
-  scripts that pass their own parameter on (the game's `instance_create` is one), which are resolved where they
-  are called; where such a script sets that parameter itself, the objects it sets it to count too, and anything
-  else lists the object. What it finds there counts for the object whose drawing code ran them, also when they are
-  reached through the scripts that drawing code calls. A method (a function kept in a variable) that drawing
-  code calls and whose body reads or moves the camera is not followed: it lists
-  the object, and so does a user event run on, or the destruction or creation of, an instance it can't name (a
-  variable, `other`, an object number the decompiler left as a number), since its events can't be looked up. A
-  script that answers under a camera condition ("is this on screen?") counts as a camera read, one that returns
-  what a state-changing call gives (`return instance_create(...)`) counts as changing state, a with-block over a
-  camera expression counts as a camera condition, and collision events count as logic. A script that returns a
-  value computed from a variable that drawing code set from the camera carries that value to its caller. A target
-  chosen by the camera (an index such as `global.slot[floor(camerax())]`, or an instance found at the camera
-  position) counts even when the value written is a constant, and a write through an accessor (`m[? key]`) goes
-  into a data structure, also through a local variable.
+  **The risk** is the drawing code itself: every Draw Begin, Draw and Draw End event, the other objects' Pre-Draw and
+  Post-Draw events, and the user events and scripts they run read the own view, and some of them store what they
+  compute into the game state. `patcher/camera_scan.py` finds those at build time (its docstring has the rules;
+  `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes;
+  like the patcher it needs the object parents, and `--partial` runs without them, which is then not the patcher's
+  decision) and the patcher acts on each. obj_time's own drawing code counts too, except its Post-Draw, where the
+  restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the user
+  events it runs (also through `with (obj_x)` blocks), the Destroy and Clean Up events of instances it destroys, the
+  Create events of instances it creates (and their parents'), a parent's event run through `event_inherited()`, and
+  so on from each of those (a Create event that creates another instance, say). A script runs for the instance it is
+  called for, so one called inside `with (obj_x)` runs its user events and `instance_destroy()` for `obj_x`, and one
+  called in the parentheses, as in `with (scr_pick())`, for the instance that runs the `with`. What runs for the
+  instances of an object runs for its children's too, each in its own version of the event. The object an instance is
+  created from is read from its argument (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever
+  the struct names), also through scripts that pass their own parameter on (the game's `instance_create` is one),
+  which are resolved where they are called; where such a script sets that parameter itself, the objects it sets it to
+  count too, and anything else lists the object. What it finds there counts for the object whose drawing code ran
+  them, also when they are reached through the scripts that drawing code calls; `script_execute(scr_x, ...)` counts
+  as a call of `scr_x`. A function kept in a variable is not followed: a method (`shake = function() {...}`), or a
+  script or method given to a variable (`f = shake`, `f = scr_x`, `f = method(self, shake)`, also through other such
+  variables). Where one that drawing code runs reads or moves the camera, that lists the object: one called through
+  its variable in the drawing code, or in the scripts and methods that this code calls, and so on. Methods are found
+  by name, whichever object defines them. A function passed to a script as an argument, or kept in an array or a
+  struct, is not followed at all. A user event run on, or the destruction or creation of, an instance the analysis
+  can't name (a variable, `other`, an object number the decompiler left as a number) lists the object too, since its
+  events can't be looked up. A script that answers under a camera condition ("is this on screen?") counts as a camera
+  read, one that returns what a state-changing call gives (`return instance_create(...)`) counts as changing state, a
+  with-block over a camera expression counts as a camera condition, and collision events count as logic. A script
+  that returns a value computed from a variable that drawing code set from the camera carries that value to its
+  caller. A target chosen by the camera (an index such as `global.slot[floor(camerax())]`, or an instance found at
+  the camera position) counts even when the value written is a constant, and a write through an accessor (`m[? key]`)
+  goes into a data structure, also through a local variable.
   - a value stored straight from a camera read into a global, a data structure, or a variable that some logic
     reads (the object's own events outside drawing, its parents' and children's, the scripts they call, or any
     `obj.var`), is computed from the shared camera: the line's right-hand side becomes
@@ -584,17 +591,19 @@ even its own player. There are three answers, and each can be turned on or off:
     anyway) stay as they are. That needs the whole condition to guarantee it: `global.menuno == 1`, alone or joined
     to the rest by `&&`, does; `(global.menuno == 1) == false` or `a || global.menuno == 1` does not, and neither
     does a check on a value that drawing code itself sets (it runs after Pre-Draw turned the own view on, so a
-    later Draw event in the same frame can see the value with the own view still on). That includes the events and
-    scripts drawing code runs, repeated until nothing more is found, however many rounds that takes;
-  - everything else (positions, new instances, random numbers, camera moves, stores inside `with` blocks, values
-    that went through local variables or scripts first, targets chosen by the camera, state changed under a camera
-    condition) puts the object on a list, and while one of those objects exists the own camera stays on the shared
-    view (`dro_cam_unsafe()`, generated per build). If the analysis itself fails, the build still works and the
-    own camera never moves; that depends only on the decompiled code, so every build of the same files falls back
-    alike. If the object parents that `export_code.csx` writes for it can't be written or read, the build stops:
-    a `data.win` built without them would differ from the other players' builds of the same files, and the
-    handshake refuses a different `data.win`. An empty file is not an error: `export_code.csx` writes it whole or
-    not at all, so it means that no object has a parent, and the build output says so.
+    later Draw event in the same frame can see the value with the own view still on), by assignment or by name
+    (`variable_global_set("menuno", 1)`, the setters on `global`; one that doesn't name the global with a string
+    counts for all three). That includes the events, scripts and methods drawing code runs, repeated until nothing
+    more is found, however many rounds that takes;
+  - everything else (positions, new instances, random numbers, camera moves, also giving the view another camera,
+    stores inside `with` blocks, values that went through local variables or scripts first, targets chosen by the
+    camera, state changed under a camera condition) puts the object on a list, and while one of those objects exists
+    the own camera stays on the shared view (`dro_cam_unsafe()`, generated per build). If the analysis itself fails,
+    the build still works and the own camera never moves; that depends only on the decompiled code, so every build of
+    the same files falls back alike. If the object parents that `export_code.csx` writes for it can't be written or
+    read, the build stops: a `data.win` built without them would differ from the other players' builds of the same
+    files, and the handshake refuses a different `data.win`. An empty file is not an error: `export_code.csx` writes
+    it whole or not at all, so it means that no object has a parent, and the build output says so.
 
   For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127
   objects that keep the own camera off. An object whose drawing code creates one of those is listed too, since the

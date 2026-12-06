@@ -177,7 +177,9 @@ def camera_hooks(texts, parents):
     call (event_inherited()), as the game did without the event."""
     inherited = "event_inherited();\n" if "obj_time" in parents else ""
     for name, call in ((HOOK_PREDRAW, "dronline_cam_begin();\n"), (HOOK_POSTDRAW, "dronline_cam_end();\n")):
-        texts[name] = call + (texts[name] if name in texts else inherited)
+        texts[name] = call + texts.get(name, inherited)
+
+
 # Immortal SOUL (immortal= in dronline.ini, see "immortal SOUL" in scr_dronline.gml): a test aid. Chapter 5's damage
 # scripts all lower global.hp and end with the game-over check (no party member above 0 HP -> scr_gameover); the
 # bullets reach them through obj_collidebullet's User Event 5. While immortal, each of them returns at once, so HP

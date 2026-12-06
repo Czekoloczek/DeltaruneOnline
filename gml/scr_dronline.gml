@@ -661,12 +661,17 @@ function dronline_draw()
 // Drawing only, like the own SOUL: nothing here changes game state or uses the shared random numbers, so every
 // machine may draw something different. Only reads: no instances, no game variables written.
 
-// True in the overworld while the players walk freely: not in a battle, menu, textbox or cutscene.
+// True in the overworld while the players walk freely: not in a battle, menu, textbox or cutscene. The game sets
+// global.interact for its menus too; an open menu (global.menuno above 0) counts on its own as well, for the leash and
+// the own camera alike: the patcher's analysis lets drawing code under a menu check stay as it is
+// (patcher/camera_scan.py, MENU_TERM), so the own view must be off whenever one holds.
 function dronline_walking()
 {
     if (variable_global_exists("fighting") && global.fighting)
         return false;
     if (variable_global_exists("interact") && global.interact != 0)
+        return false;
+    if (variable_global_exists("menuno") && global.menuno > 0)
         return false;
     return true;
 }
@@ -707,7 +712,7 @@ function dronline_chara(p)
 // for a second, because Kris walked on) is put next to Kris, where it would stand when following him. This is game
 // logic: it changes positions, so it must be the same on every machine. It reads only the shared camera and the
 // positions, once per frame at the start of obj_time's Begin Step (dronline_step), in the overworld only (no battle,
-// menu, textbox or cutscene), and the host decides whether it is on (session flags, bit 1).
+// menu, textbox or cutscene: dronline_walking), and the host decides whether it is on (session flags, bit 1).
 function dronline_leash()
 {
     if (!global.dro_leash || !global.dro_net || global.dro_connecting || global.dro_obj_cater < 0)
@@ -888,10 +893,9 @@ function dronline_cam_begin()
     if (!global.dro_net || global.dro_connecting || global.dro_camera != "own")
         return;
     // the shared camera follows player 1 anyway, and with the leash on every character stays on the shared screen.
-    // An open menu (global.menuno above 0) keeps the shared view too, checked on its own: the patcher's analysis
-    // lets drawing code under such a check stay as it is (patcher/camera_scan.py, MENU_TERM)
-    if (global.dro_player == 1 || !dronline_walking() || global.dro_leash
-        || (variable_global_exists("menuno") && global.menuno > 0))
+    // dronline_walking() keeps it shared in a battle, menu, textbox or cutscene, also while a menu is open
+    // (global.menuno above 0) whatever global.interact says: the patcher's analysis relies on that
+    if (global.dro_player == 1 || !dronline_walking() || global.dro_leash)
     {
         global.dro_cam_room = -1;
         return;
@@ -1036,6 +1040,9 @@ function dro_cam_o(v)
 // Post-Draw of obj_time (hooked by the patcher, and called defensively at Begin Step / Pre-Draw): the shared
 // camera again, exactly where the game left it. Single-use and bound to the camera handle and room moved in
 // Pre-Draw; dro_cam_moved (dro_cam_vx/vy) stays valid until the next Begin Step / Pre-Draw for Draw GUI arrows.
+// A camera that the view no longer shows is not written to (its handle may be another camera's by then), so drawing
+// code that gives the view another camera keeps the own camera off: the patcher lists its object (camera_scan.py,
+// CAM_WRITE), since the camera switched away from would keep the own position.
 function dronline_cam_end()
 {
     if (!variable_global_exists("dro_mode") || !global.dro_cam_pending)

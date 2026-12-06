@@ -9,7 +9,7 @@ value reaches the game state, which must be the same on every machine.
 
 analyze() reads every such event line by line (the decompiler's output is regular enough for that) and lists:
 
-  write    a camera is moved
+  write    a camera is moved, or the view gets another camera (or one is destroyed)
   store    a value computed from the camera goes into the game state, or goes where the camera decides (an index or
            an instance chosen from it: global.slot[floor(camerax())] = 1)
   branch   state changes only when a condition on the camera holds (for example an object that culls itself when
@@ -33,11 +33,18 @@ can't be looked up: that puts the object on the list. A name read as receiver.na
 can be the object (its family, other, a variable or an array element). A script that returns a value computed from
 such a variable carries it to its caller (scripts run in the caller's scope); a method (a function kept in a
 variable) that mentions it counts as one that does. A script that returns what a state-changing call gives
-(return instance_create(...)) changes state.
+(return instance_create(...)) changes state. script_execute(scr_x, ...) reads as scr_x(...).
+
+A function kept in a variable is not followed: a method (f = function() {...}), or a script or method given to a
+variable (g = scr_x, g = f, g = method(self, f), also through other such variables). Where one that drawing code runs
+(called through its variable, also from the scripts and methods it calls, and so on) reads or moves the camera, that
+lists the object. Methods are found by name, whichever object defines them. A function passed to a script as an
+argument, or kept in an array or a struct, is not followed at all.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
-draws sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing).
+draws sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing): by assignment, or through
+variable_global_set and the setters on global, where one that doesn't name the global with a string counts for all.
 
 camera_rules() then decides, per line and per object (decide(), which tools/scan_camera_draw.py prints too):
 
@@ -65,9 +72,13 @@ CAM_READ = re.compile(
     r"|\b__view_get\s*\(\s*e__VW\.(?:XView|YView)\b"
     r"|\bview_[xy]view\b"
 )
+# a camera moved, or the view given another camera (or one destroyed): the restore in Post-Draw puts back only the
+# camera that Pre-Draw moved, and only while the view still shows it, so a camera switched away from while the own
+# view is on would keep the own position, and the game could switch back to it later
 CAM_WRITE = re.compile(
-    r"\bcamera_set_view_pos\s*\(|\bcamera_set_view_target\s*\("
-    r"|\b__view_set\s*\(\s*e__VW\.(?:XView|YView|Object)\b"
+    r"\bcamera_set_view_pos\s*\(|\bcamera_set_view_target\s*\(|\bcamera_destroy\s*\("
+    r"|\b__view_set\s*\(\s*e__VW\.(?:XView|YView|Object|Camera)\b"
+    r"|\bview_set_camera\s*\(|\bview_camera\s*\[[^\]]*\]\s*=(?!=)"
 )
 BUILTIN_EFFECTS = [
     ("create", r"instance_create\w*|instance_copy|instance_change"),
@@ -124,6 +135,12 @@ MENU_TERM = re.compile(
 DRAW_SETS = {"interact": set(), "menuno": False, "fighting": False}
 MENU_SET = re.compile(r"\bglobal\.(interact|menuno|fighting)\s*(\+\+|--|\?\?=|[-+*/%|&^]=|=(?!=))\s*([^;\n]*)"
                       r"|(?:\+\+|--)\s*global\.(interact|menuno|fighting)\b")
+MENU_GLOBALS = ("interact", "menuno", "fighting")
+# a global set by its name: variable_global_set(name, value), and the instance and struct setters on global. A bare
+# variable_global_set (not called there) is the function passed on, so it can set any global to anything.
+GLOBAL_SETTER = re.compile(r"\bvariable_global_set\b"
+                           r"|\b(?:variable_instance_set|variable_struct_set|struct_set)\s*\(\s*global\s*,")
+STRING = re.compile(r"@?\"([^\"\\]*)\"|'([^'\\]*)'")
 # what each object's drawing code creates, and the parents (filled by analyze(), used by decide())
 LAST_CREATES = {}
 LAST_PARENTS = {}
@@ -227,12 +244,52 @@ def menu_guard(cond):
     return False
 
 
+def close_paren(text, i):
+    """The position of the ) that closes the ( at text[i], or the end of the text when it ends first."""
+    depth = 0
+    for k in range(i, len(text)):
+        if text[k] == "(":
+            depth += 1
+        elif text[k] == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(text)
+
+
+def global_sets(line):
+    """(name, value) for every global that this line sets through a function (GLOBAL_SETTER), as far as it is one of
+    MENU_GLOBALS: the name is None where the line doesn't name the global with a string (it can be any of them), and
+    the value None where it can't be read (a function passed on)."""
+    plain = strip_strings(line)     # same positions as the line, up to a // comment
+    out = []
+    for m in GLOBAL_SETTER.finditer(plain):
+        start = plain.find("(", m.start())
+        if m.group(0) == "variable_global_set" and (start < 0 or plain[m.end():start].strip()):
+            out.append((None, None))
+            continue
+        skip = 0 if m.group(0) == "variable_global_set" else 1
+        end = close_paren(plain, start)
+        args, spans, pos = split_top(plain[start + 1:end]), [], start + 1
+        for a in args:
+            spans.append((pos, pos + len(a)))
+            pos += len(a) + 1
+        value = args[skip + 1].strip() if len(args) > skip + 1 else None
+        lit = STRING.fullmatch(line[spans[skip][0]:spans[skip][1]].strip()) if len(args) > skip else None
+        if lit is None:
+            out.append((None, value))
+        elif (lit.group(1) or lit.group(2)) in MENU_GLOBALS:
+            out.append((lit.group(1) or lit.group(2), value))
+    return out
+
+
 def note_menu_sets(text):
-    """Adds to DRAW_SETS what this code, which runs while the game draws, sets; True when that added anything."""
+    """Adds to DRAW_SETS what this code, which runs while the game draws, sets: by assignment, or through a function
+    that sets a global by its name (global_sets, which needs the code with its strings); True when that added
+    anything."""
     before = (set(DRAW_SETS["interact"]), DRAW_SETS["menuno"], DRAW_SETS["fighting"])
-    for m in MENU_SET.finditer(strip_strings(text)):
-        name = m.group(1) or m.group(4)
-        value = m.group(3).strip() if m.group(2) == "=" else None
+
+    def note(name, value):
         const = None
         if value is not None and re.fullmatch(r"-?\d+", value):
             const = int(value)
@@ -244,6 +301,12 @@ def note_menu_sets(text):
             DRAW_SETS["menuno"] |= const is None or const > 0
         else:
             DRAW_SETS["fighting"] |= const != 0
+    for m in MENU_SET.finditer(strip_strings(text)):
+        note(m.group(1) or m.group(4), m.group(3).strip() if m.group(2) == "=" else None)
+    for line in text.split("\n"):
+        for name, value in global_sets(line):
+            for n in (name,) if name else MENU_GLOBALS:
+                note(n, value)
     return before != (DRAW_SETS["interact"], DRAW_SETS["menuno"], DRAW_SETS["fighting"])
 
 
@@ -728,9 +791,12 @@ def analyze(texts, parents=None):
         children[p].add(c)
     DRAW_SETS["interact"] = set()
     DRAW_SETS["menuno"] = DRAW_SETS["fighting"] = False
+    # script_execute(scr_x, a) reads as scr_x(a) from here on (the line numbers stay; the patcher changes the code it
+    # was given, not this copy)
+    texts = {e: direct_calls(t) for e, t in texts.items()}
     funcs = split_functions(texts)
-    calls = {name: set(CALL.findall(strip_strings("\n".join(lines)))) & set(funcs)
-             for name, (_, _, lines) in funcs.items()}
+    script_names = {name: set(CALL.findall(strip_strings("\n".join(lines)))) for name, (_, _, lines) in funcs.items()}
+    calls = {name: names & set(funcs) for name, names in script_names.items()}
     words = {name: set(WORD.findall(strip_strings("\n".join(lines)))) for name, (_, _, lines) in funcs.items()}
     func_escapes = {name: bool(ESCAPE.search(strip_strings("\n".join(lines)))
                                or ANY_EFFECT.search(strip_strings("\n".join(lines))))
@@ -747,6 +813,32 @@ def analyze(texts, parents=None):
 
     info = script_info(funcs)
     methods = method_bodies(texts)
+    method_set = set(methods)
+    method_names = {m: set(CALL.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
+                    for m, bodies in methods.items()}
+    refs = function_refs(texts, method_set | set(funcs))
+    reached_cache = {}
+
+    def reached(name):
+        """What a call of `name` runs, as far as the analysis reads it only in part: ("method", m) for a method (a
+        function kept in a variable) and ("ref", s) for a script called through a variable (refs), also further down,
+        through the scripts and methods that those call; ("script", s) for a script called by its name on the way."""
+        if name not in reached_cache:
+            out, seen, todo = set(), set(), [name]
+            while todo:
+                n = todo.pop()
+                if n in seen:
+                    continue
+                seen.add(n)
+                if n in funcs:
+                    out.add(("script", n))
+                    todo.extend(script_names[n])
+                    continue
+                for t in ({n} & method_set) | refs.get(n, set()):
+                    out.add(("ref" if t in funcs else "method", t))
+                    todo.extend(script_names[t] if t in funcs else method_names[t])
+            reached_cache[name] = out
+        return reached_cache[name]
     # scripts that make an instance of an object their caller passes (the game's instance_create is one): the
     # argument positions, so that a call names the object
     wrappers = {f: set() for f in funcs}
@@ -794,9 +886,11 @@ def analyze(texts, parents=None):
         if entry not in reach_cache:
             lines = texts[entry].split("\n")
             menu_lines = Body(lines, (), info).scan().menu_lines
-            live = "\n".join(strip_strings(l) for k, l in enumerate(lines, 1) if k not in menu_lines)
-            reach_cache[entry] = (live, sorted(closure(set(CALL.findall(live)) & set(funcs))))
-        return reach_cache[entry]
+            raw = [l for k, l in enumerate(lines, 1) if k not in menu_lines]
+            live = "\n".join(strip_strings(l) for l in raw)
+            # the same lines with their strings too (note_menu_sets reads variable_global_set("menuno", ...))
+            reach_cache[entry] = (live, sorted(closure(set(CALL.findall(live)) & set(funcs))), "\n".join(raw))
+        return reach_cache[entry][:2]
 
     def reach_of(entry):
         live, fs = reach_parts(entry)
@@ -916,14 +1010,18 @@ def analyze(texts, parents=None):
     while True:
         events, unknown_targets = traverse()
         grew = False
+        runs = set()
         for e in sorted({e for _, e, _, _ in events}):
             live, fs = reach_parts(e)
-            grew |= note_menu_sets(live)
+            grew |= note_menu_sets(reach_cache[e][2])
             for f in fs:
                 grew |= note_menu_sets("\n".join(funcs[f][2]))
-            for name in set(CALL.findall(live)) - set(funcs):
-                for b in methods.get(name, ()):
-                    grew |= note_menu_sets("\n".join(b))
+            # the methods it runs and the scripts it calls through variables, also from those and from its scripts
+            for name in set(CALL.findall(live)):
+                runs |= reached(name)
+        for kind, t in sorted(runs):
+            for b in methods[t] if kind == "method" else [funcs[t][2]]:
+                grew |= note_menu_sets("\n".join(b))
         if not grew:
             break
     objects = set(obj_entries) | set(parents) | set(parents.values())
@@ -983,9 +1081,15 @@ def analyze(texts, parents=None):
             drawn_cache[key] = ok
         return drawn_cache[key]
 
-    method_cam = {}     # name -> whether a body reads or moves the camera
+    method_cam = {}     # method -> whether a body reads or moves the camera
     for name, bodies in methods.items():
         method_cam[name] = any(s.reads or s.writes for s in (Body(b, (), info).scan() for b in bodies))
+
+    def runs_cam(name):
+        """A call of `name` runs a function that the analysis does not follow and whose body reads or moves the
+        camera: a method, or a script called through a variable (reached())."""
+        return any(method_cam[t] if kind == "method" else info[t]["reads"] or info[t]["writes"]
+                   for kind, t in reached(name) if kind != "script")
 
     method_words = {name: set(WORD.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
                     for name, bodies in methods.items()}
@@ -996,20 +1100,15 @@ def analyze(texts, parents=None):
         """The hits of one entry and its menu-only lines (the same for every object whose drawing code runs it)."""
         if entry not in entry_hits:
             b = Body(texts[entry].split("\n"), (), info).scan()
-            # a method (a function kept in a variable) that drawing code calls and whose body reads or moves the
-            # camera: its effects are not followed, so the object counts as unsafe (a move made while the own view is
-            # on would be undone by the restore in Post-Draw on this machine only)
-            called = closure(set(CALL.findall(strip_strings(texts[entry]))) & set(funcs))
-            script_calls = set().union(*(set(CALL.findall(strip_strings("\n".join(funcs[f][2])))) for f in called)) \
-                if called else set()
+            # a call that runs a method (a function kept in a variable) or a script through a variable, here or in
+            # the scripts and methods it calls, whose body reads or moves the camera: such functions are not
+            # followed, so the object counts as unsafe (a move made while the own view is on would be undone by the
+            # restore in Post-Draw on this machine only)
             for n, line in enumerate(texts[entry].split("\n"), 1):
                 t = strip_strings(line)
-                for name in CALL.findall(t):
-                    if method_cam.get(name) and name not in funcs:
+                for name in sorted(set(CALL.findall(t))):
+                    if runs_cam(name):
                         b.hits.append(("store", n, "call " + name, t.strip(), "method", False))
-            for name in sorted(script_calls):
-                if method_cam.get(name) and name not in funcs:
-                    b.hits.append(("store", 0, "call " + name, "(in a script this code calls)", "method", False))
             entry_hits[entry] = (b.hits, b.menu_lines)
         return entry_hits[entry]
 
@@ -1059,6 +1158,44 @@ INHERITED = re.compile(r"\bevent_inherited\s*\(")
 
 
 METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*function\b")
+SCRIPT_EXECUTE = re.compile(r"\bscript_execute\s*\(\s*([A-Za-z_]\w*)\s*(?:,\s*|(?=\)))")
+REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
+METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
+
+
+def direct_calls(text):
+    """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes."""
+    return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(", text)
+
+
+def function_refs(texts, known):
+    """name -> the functions (of `known`: methods and scripts) that a variable of that name can hold: one given a
+    function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)), also through other such
+    variables (g = f). By name, like the methods themselves (method_bodies)."""
+    given = defaultdict(set)
+    for text in texts.values():
+        for line in text.split("\n"):
+            m = match_assign(strip_strings(line).strip())
+            if not m or m.group("op") != "=" or "[" in m.group("lhs"):
+                continue
+            value = unwrap(m.group("rhs"))
+            w = METHOD_WRAP.fullmatch(value)
+            if w:
+                args = split_top(w.group(1))
+                value = unwrap(args[1]) if len(args) == 2 else ""
+            r = REF_VALUE.fullmatch(value)
+            if r:
+                given[m.group("lhs").split(".")[-1].strip()].add(r.group(1))
+    refs = {}
+    grew = True
+    while grew:
+        grew = False
+        for name, values in given.items():
+            new = (values & known).union(*(refs.get(v, ()) for v in values))
+            if new - refs.get(name, set()):
+                refs[name] = refs.get(name, set()) | new
+                grew = True
+    return refs
 
 
 def method_bodies(texts):

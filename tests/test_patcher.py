@@ -362,6 +362,59 @@ class CameraRules(unittest.TestCase):
             self.assertIn("obj_mk", rules(body), body)
         self.assertEqual(dict(rules("    image_index = 1;\n")), {}, "a method that leaves the camera alone")
 
+    def test_a_function_called_through_a_variable_counts(self):
+        # a variable given a method (or a script) calls the same body, which the analysis does not follow
+        shake = "shake = function()\n{\n    camera_set_view_pos(view_camera[0], 0, 0);\n};\n"
+        scr = {"gml_GlobalScript_scr_cam": "function scr_cam()\n{\n    return camerax();\n}"}
+        for how, create, draw in (
+            ("a variable", shake + "f = shake;", "f();"),
+            ("a variable of an instance", shake + "obj_mk.f = self.shake;", "f();"),
+            ("a bound method", shake + "f = method(self, shake);", "f();"),
+            ("a chain of variables", shake + "g = shake;\nf = g;", "f();"),
+            ("a local variable", shake, "var f = shake;\nf();"),
+            ("a script given to a variable", "f = scr_cam;", "f();"),
+        ):
+            _, _, unsafe = self.rules(dict(scr, gml_Object_obj_ctl_Create_0=create, gml_Object_obj_mk_Draw_0=draw))
+            self.assertIn("obj_mk", unsafe, how)
+        _, _, unsafe = self.rules({"gml_Object_obj_ctl_Create_0": "nod = function()\n{\n    image_index = 1;\n};\nf = nod;",
+                                   "gml_Object_obj_mk_Draw_0": "f();"})
+        self.assertEqual(dict(unsafe), {}, "a function that leaves the camera alone")
+
+    def test_a_method_that_hands_the_camera_move_on_counts(self):
+        inner = "inner = function()\n{\n    camera_set_view_pos(view_camera[0], 0, 0);\n};\n"
+        mid = {"gml_GlobalScript_scr_mid": "function scr_mid()\n{\n    inner();\n}"}
+        for how, create, draw in (
+            ("to another method", inner + "outer = function()\n{\n    inner();\n};", "outer();"),
+            ("through a script", inner + "outer = function()\n{\n    scr_mid();\n};", "outer();"),
+            ("from a script that drawing code calls", inner + "outer = function()\n{\n    inner();\n};", "scr_draw();"),
+        ):
+            _, _, unsafe = self.rules(dict(mid, gml_Object_obj_ctl_Create_0=create, gml_Object_obj_mk_Draw_0=draw,
+                                           gml_GlobalScript_scr_draw="function scr_draw()\n{\n    outer();\n}"))
+            self.assertIn("obj_mk", unsafe, how)
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_ctl_Create_0": "inner = function()\n{\n    image_index = 1;\n};\n"
+                                           "outer = function()\n{\n    inner();\n};",
+            "gml_Object_obj_mk_Draw_0": "outer();"})
+        self.assertEqual(dict(unsafe), {}, "methods that leave the camera alone")
+
+    def test_a_script_run_through_script_execute_is_read_like_a_call(self):
+        scr = {"gml_GlobalScript_scr_left": "function scr_left()\n{\n    global.left = camerax();\n}"}
+        for line in ("script_execute(scr_left);", "script_execute(scr_left, 1);"):
+            _, _, unsafe = self.rules(dict(scr, gml_Object_obj_se_Draw_0=line))
+            self.assertIn("obj_se", unsafe, line)
+
+    def test_drawing_code_that_gives_the_view_another_camera_counts(self):
+        # the restore in Post-Draw writes only to the camera that the view still shows: one switched away from while
+        # the own view is on would keep the own position, and the game could switch back to it
+        for line in ("view_camera[0] = cam_zoom;", "view_set_camera(0, cam_zoom);",
+                     "__view_set(e__VW.Camera, 0, cam_zoom);", "camera_destroy(cam_zoom);"):
+            _, _, unsafe = self.rules({"gml_Object_obj_zoom_Draw_0": line})
+            self.assertIn("obj_zoom", unsafe, line)
+        for line in ("var c = view_camera[0];\ndraw_text(0, 0, c);",
+                     "if (view_camera[0] == cam_zoom)\n{\n    draw_self();\n}"):
+            _, _, unsafe = self.rules({"gml_Object_obj_zoom_Draw_0": line})
+            self.assertEqual(dict(unsafe), {}, line)
+
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",
@@ -596,6 +649,18 @@ class CameraRules(unittest.TestCase):
         }.items():
             _, _, unsafe = self.rules(dict(body, **extra))
             self.assertEqual(dict(unsafe), {}, how)
+
+    def test_a_menu_value_set_by_name_while_drawing_is_no_guarantee(self):
+        body = {"gml_Object_obj_mn_Draw_0": "if (global.menuno == 1)\n{\n    instance_create(camerax(), 0, obj_box);\n}"}
+        for line in ('variable_global_set("menuno", 1);', "variable_global_set(which, 1);",
+                     'struct_set(global, "menuno", 1);', 'variable_instance_set(global, "menuno", choice);',
+                     'scr_later(variable_global_set, "menuno", 1);'):
+            _, _, unsafe = self.rules(dict(body, gml_Object_obj_open_Draw_0=line))
+            self.assertIn("obj_mn", unsafe, line)
+        for line in ('variable_global_set("menuno", 0);', 'variable_global_set("lastroom", 1);',
+                     'variable_global_set("menuno", -1); // "menuno", 1'):
+            _, _, unsafe = self.rules(dict(body, gml_Object_obj_open_Draw_0=line))
+            self.assertEqual(dict(unsafe), {}, line)
 
     def test_menu_values_set_in_a_chain_are_followed_to_the_end(self):
         # each pass of the analysis can open only the next link: interact 1 makes the code under "== 1" run, which
@@ -843,16 +908,28 @@ class CameraHooks(unittest.TestCase):
         self.assertEqual(t[dp.HOOK_PREDRAW], "dronline_cam_begin();\nif (skip)\n    exit;\nshadow_draw();\n")
         self.assertEqual(t[dp.HOOK_POSTDRAW], "dronline_cam_end();\nif (a)\n    exit;\ndraw_x();\n")
 
+    @staticmethod
+    def module_function(name):
+        with open(dp.MODULE, encoding="utf-8") as f:
+            module = f.read()
+        body = module[module.index("function %s(" % name):]
+        return body[:body.index("\nfunction ")]
+
     def test_an_open_menu_keeps_the_shared_view(self):
         # the analysis lets drawing code under a menu check (camera_scan.MENU_TERM: global.menuno above 0) stay as it
         # is, so the own view must stay off then, whatever global.interact says
-        with open(dp.MODULE, encoding="utf-8") as f:
-            module = f.read()
-        begin = module[module.index("function dronline_cam_begin("):]
-        begin = begin[:begin.index("\nfunction ")]
-        guard = re.search(r"global\.menuno\s*>\s*0", begin)
-        self.assertIsNotNone(guard)
-        self.assertLess(guard.start(), begin.index("camera_set_view_pos"))
+        self.assertRegex(self.module_function("dronline_walking"),
+                         r"global\.menuno\s*>\s*0\)\s*\n\s*return false;")
+        begin = self.module_function("dronline_cam_begin")
+        self.assertLess(begin.index("!dronline_walking()"), begin.index("camera_set_view_pos"))
+
+    def test_the_leash_stops_while_a_menu_is_open(self):
+        # docs/DESIGN.md: the leash changes positions only while the players walk freely, not while a menu is open
+        self.assertRegex(self.module_function("dronline_walking"),
+                         r"global\.menuno\s*>\s*0\)\s*\n\s*return false;")
+        leash = self.module_function("dronline_leash")
+        self.assertRegex(leash, r"var walking = dronline_walking\(\);")
+        self.assertLess(leash.index("if (walking && "), leash.index("x = dro_leash_x"))
 
 
 # Made-up scripts in the shape the decompiler prints (a // comment after the arguments), not the game's code.
