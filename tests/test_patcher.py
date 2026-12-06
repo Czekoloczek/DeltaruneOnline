@@ -362,6 +362,17 @@ class CameraRules(unittest.TestCase):
             self.assertIn("obj_mk", rules(body), body)
         self.assertEqual(dict(rules("    image_index = 1;\n")), {}, "a method that leaves the camera alone")
 
+    def test_a_method_made_inside_method_counts_too(self):
+        # shake = method(id, function() {...}) makes a method just as shake = function() {...} does
+        def rules(body):
+            return self.rules({
+                "gml_Object_obj_ctl_Create_0": "shake = method(id, function()\n{\n%s});" % body,
+                "gml_Object_obj_mk_Draw_0": "shake();",
+            })[2]
+        self.assertIn("obj_mk", rules("    camera_set_view_pos(view_camera[0], 0, 0);\n"))
+        self.assertIn("obj_mk", rules("    global.spot = camerax();\n"))
+        self.assertEqual(dict(rules("    image_index = 1;\n")), {}, "a method that leaves the camera alone")
+
     def test_a_function_called_through_a_variable_counts(self):
         # a variable given a method (or a script) calls the same body, which the analysis does not follow
         shake = "shake = function()\n{\n    camera_set_view_pos(view_camera[0], 0, 0);\n};\n"
@@ -402,6 +413,172 @@ class CameraRules(unittest.TestCase):
         for line in ("script_execute(scr_left);", "script_execute(scr_left, 1);"):
             _, _, unsafe = self.rules(dict(scr, gml_Object_obj_se_Draw_0=line))
             self.assertIn("obj_se", unsafe, line)
+
+    def test_a_script_execute_over_several_lines_keeps_the_line_numbers(self):
+        # the patcher fixes lines by their numbers: one line fewer in the analysis's copy would wrap the line above
+        t, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_nop": "function scr_nop(arg0)\n{\n    return arg0;\n}",
+            "gml_Object_obj_se_Draw_0": "script_execute(scr_nop,\n    0);\nglobal.unrelated = 0;\n"
+                                        "global.spot = camerax();",
+        })
+        self.assertEqual(t["gml_Object_obj_se_Draw_0"], "script_execute(scr_nop,\n    0);\nglobal.unrelated = 0;\n"
+                                                        "global.spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);")
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_user_event_whose_number_is_not_written_out_can_be_any(self):
+        for call in ("event_user(n);", "event_user(state + 1);", "with (obj_sun)\n{\n    event_user(n);\n}"):
+            owner = "obj_sun" if "with" in call else "obj_ev"
+            _, _, unsafe = self.rules({"gml_Object_obj_ev_Draw_0": call,
+                                       "gml_Object_%s_Other_12" % owner: "x = camerax() + 320;"})
+            self.assertIn("obj_ev", unsafe, call)
+            _, _, unsafe = self.rules({"gml_Object_obj_ev_Draw_0": call,
+                                       "gml_Object_%s_Other_12" % owner: "image_index = 1;"})
+            self.assertEqual(dict(unsafe), {}, call + " (an event that leaves the camera alone)")
+
+    def test_an_event_run_through_event_perform_counts(self):
+        for call, ev in (("event_perform(ev_step, ev_step_normal);", "Step_0"),
+                         ("event_perform(ev_alarm, 0);", "Alarm_0"),
+                         ("event_perform(ev_other, ev_user2);", "Other_12"),
+                         ("event_perform(3, 2);", "Step_2"),
+                         ("event_perform(ev_alarm, k);", "Alarm_3")):
+            _, _, unsafe = self.rules({"gml_Object_obj_ep_Draw_0": call,
+                                       "gml_Object_obj_ep_" + ev: "x = camerax() + 1;"})
+            self.assertIn("obj_ep", unsafe, call)
+        _, _, unsafe = self.rules({"gml_Object_obj_ep_Draw_0": "event_perform(kind, 0);"})
+        self.assertIn("obj_ep", unsafe, "an event type it can't name")
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_ep_Draw_0": "with (obj_b)\n{\n    event_perform(ev_draw, ev_draw_normal);\n}",
+            "gml_Object_obj_b_Draw_0": "x = camerax();"})
+        self.assertIn("obj_b", unsafe)
+        self.assertNotIn("obj_ep", unsafe, "it is obj_b's own drawing code, and obj_b exists while it runs")
+
+    def test_what_a_function_kept_in_a_variable_makes_destroys_or_runs_counts(self):
+        spawn = {"gml_GlobalScript_scr_spawn": "function scr_spawn()\n{\n    instance_create(0, 0, obj_new);\n}",
+                 "gml_Object_obj_new_Create_0": "x = camerax();"}
+        poke = "poke = function()\n{\n    event_user(0);\n};"
+        for how, texts in (
+            ("a script given to a variable that creates", dict(spawn, gml_Object_obj_mk_Create_0="f = scr_spawn;",
+                                                                gml_Object_obj_mk_Draw_0="f();")),
+            ("a method that creates", dict(spawn, gml_Object_obj_mk_Draw_0="spawn();", gml_Object_obj_mk_Create_0=
+                                           "spawn = function()\n{\n    instance_create(0, 0, obj_new);\n};")),
+            ("a method that destroys its instance", {
+                "gml_Object_obj_mk_Create_0": "pop = function()\n{\n    instance_destroy();\n};",
+                "gml_Object_obj_mk_Draw_0": "pop();",
+                "gml_Object_obj_mk_Destroy_0": "instance_create(camerax() + 320, 0, obj_respawn);"}),
+            ("a method that runs a user event", {
+                "gml_Object_obj_mk_Create_0": poke, "gml_Object_obj_mk_Draw_0": "poke();",
+                "gml_Object_obj_mk_Other_10": "x = camerax() + 320;"}),
+            ("another instance's method in a with-block", {
+                "gml_Object_obj_sun_Create_0": poke, "gml_Object_obj_mk_Draw_0": "with (obj_sun)\n{\n    poke();\n}",
+                "gml_Object_obj_sun_Other_10": "x = camerax() + 320;"}),
+            ("another instance's method called through it", {
+                "gml_Object_obj_sun_Create_0": poke, "gml_Object_obj_mk_Draw_0": "obj_sun.poke();",
+                "gml_Object_obj_sun_Other_10": "x = camerax() + 320;"}),
+            ("the method of an instance it can't name", {
+                "gml_Object_obj_sun_Create_0": poke, "gml_Object_obj_mk_Draw_0": "other.poke();",
+                "gml_Object_obj_sun_Other_10": "x = camerax() + 320;"}),
+        ):
+            _, _, unsafe = self.rules(texts)
+            self.assertIn("obj_mk", unsafe, how)
+        _, _, unsafe = self.rules({"gml_Object_obj_sun_Create_0": poke, "gml_Object_obj_mk_Draw_0": "obj_moon.poke();",
+                                   "gml_Object_obj_sun_Other_10": "x = camerax() + 320;"})
+        self.assertEqual(dict(unsafe), {}, "obj_moon has no poke of obj_sun's")
+
+    def test_only_the_function_in_the_variable_that_the_call_reads_counts(self):
+        # by name alone, every object's method of a common name would count for each object that calls its own
+        def cleanup(prefix="", pad=""):
+            body = ("%sclean_up = function()\n{\n    with (target)\n    {\n        instance_destroy();\n    }\n};"
+                    % prefix)
+            return "\n".join(pad + line for line in body.split("\n"))
+        base = {"gml_Object_obj_b_Create_0": "clean_up = function()\n{\n    image_index = 1;\n};",
+                "gml_Object_obj_b_Draw_0": "clean_up();"}
+        _, _, unsafe = self.rules(dict(base, gml_Object_obj_a_Create_0=cleanup()))
+        self.assertEqual(dict(unsafe), {}, "obj_a's own clean_up")
+        _, _, unsafe = self.rules(dict(base, gml_Object_obj_a_Create_0=cleanup("obj_c.")))
+        self.assertEqual(dict(unsafe), {}, "obj_c's clean_up")
+        for how, texts in (
+            ("set for obj_b in a with-block", {
+                "gml_Object_obj_a_Create_0": "with (obj_b)\n{\n%s\n}" % cleanup(pad="    ")}),
+            ("set through obj_b.", {"gml_Object_obj_a_Create_0": cleanup("obj_b.")}),
+            ("set for an instance it can't name", {"gml_Object_obj_a_Create_0": cleanup("inst.")}),
+            ("set by a script, for the instance that calls it", {
+                "gml_GlobalScript_scr_setup": "function scr_setup()\n{\n%s\n}" % cleanup(pad="    ")}),
+        ):
+            _, _, unsafe = self.rules(dict(base, **texts))
+            self.assertIn("obj_b", unsafe, how)
+
+    def test_a_method_runs_for_the_instance_it_is_bound_to(self):
+        # a method runs for the instance whose code made it, wherever it is called from: its instance_destroy()
+        # destroys that one (method() binds it to another, a script too)
+        reads = "instance_create(camerax() + 320, 0, obj_respawn);"
+        pop = "pop = function()\n{\n    instance_destroy();\n};"
+        kill = {"gml_GlobalScript_scr_kill": "function scr_kill()\n{\n    instance_destroy();\n}"}
+
+        def made_inside(bind):
+            return "pop = method(%s, function()\n{\n    instance_destroy();\n});" % bind
+        for how, texts, listed in (
+            ("a script that method() binds to an instance it can't name", {
+                **kill, "gml_Object_obj_b_Create_0": "f = method(target, scr_kill);",
+                "gml_Object_obj_b_Draw_0": "f();"}, True),
+            ("a script that method() binds to obj_c", {
+                **kill, "gml_Object_obj_b_Create_0": "f = method(obj_c, scr_kill);",
+                "gml_Object_obj_c_Destroy_0": reads, "gml_Object_obj_b_Destroy_0": "image_index = 1;",
+                "gml_Object_obj_b_Draw_0": "f();"}, True),
+            ("the same, where only obj_b's Destroy event reads the camera", {
+                **kill, "gml_Object_obj_b_Create_0": "f = method(obj_c, scr_kill);",
+                "gml_Object_obj_b_Destroy_0": reads, "gml_Object_obj_c_Destroy_0": "image_index = 1;",
+                "gml_Object_obj_b_Draw_0": "f();"}, False),
+            ("a method made inside method(id, ...)", {
+                "gml_Object_obj_b_Create_0": made_inside("id"), "gml_Object_obj_b_Destroy_0": reads,
+                "gml_Object_obj_b_Draw_0": "pop();"}, True),
+            ("a method made inside method(obj_c, ...)", {
+                "gml_Object_obj_b_Create_0": made_inside("obj_c"), "gml_Object_obj_c_Destroy_0": reads,
+                "gml_Object_obj_b_Destroy_0": "image_index = 1;", "gml_Object_obj_b_Draw_0": "pop();"}, True),
+            ("the same, where only obj_b's Destroy event reads the camera", {
+                "gml_Object_obj_b_Create_0": made_inside("obj_c"), "gml_Object_obj_b_Destroy_0": reads,
+                "gml_Object_obj_c_Destroy_0": "image_index = 1;", "gml_Object_obj_b_Draw_0": "pop();"}, False),
+            ("an instance it can't name, with its own method", {
+                "gml_Object_obj_c_Create_0": pop, "gml_Object_obj_c_Destroy_0": reads,
+                "gml_Object_obj_b_Draw_0": "with (target)\n{\n    pop();\n}"}, True),
+            ("the same, with a Destroy event that leaves the camera alone", {
+                "gml_Object_obj_c_Create_0": pop, "gml_Object_obj_c_Destroy_0": "image_index = 1;",
+                "gml_Object_obj_b_Draw_0": "with (target)\n{\n    pop();\n}"}, False),
+            ("a method that obj_a made for obj_b", {"gml_Object_obj_a_Create_0": "obj_b." + pop,
+                                                    "gml_Object_obj_a_Destroy_0": reads,
+                                                    "gml_Object_obj_b_Draw_0": "pop();"}, True),
+            ("the same, where only obj_b's Destroy event reads the camera", {
+                "gml_Object_obj_a_Create_0": "obj_b." + pop, "gml_Object_obj_b_Destroy_0": reads,
+                "gml_Object_obj_b_Draw_0": "pop();"}, False),
+            ("a method that a script makes for obj_b: bound to the script's caller", {
+                "gml_GlobalScript_scr_arm": "function scr_arm()\n{\n    obj_b.pop = function()\n    {\n"
+                                            "        instance_destroy();\n    };\n}",
+                "gml_Object_obj_b_Draw_0": "pop();"}, True),
+            ("another instance's method in a variable", {"gml_Object_obj_c_Create_0": pop,
+                                                         "gml_Object_obj_c_Destroy_0": reads,
+                                                         "gml_Object_obj_b_Create_0": "f = obj_c.pop;",
+                                                         "gml_Object_obj_b_Draw_0": "f();"}, True),
+            ("the same, bound to obj_b with method()", {"gml_Object_obj_c_Create_0": pop,
+                                                        "gml_Object_obj_b_Destroy_0": reads,
+                                                        "gml_Object_obj_b_Create_0": "f = method(self, obj_c.pop);",
+                                                        "gml_Object_obj_b_Draw_0": "f();"}, True),
+            ("given to a new instance, bound to it", {
+                "gml_Object_obj_c_Create_0": pop + "\nvar p = instance_create(0, 0, obj_b);\n"
+                                                   "p.f = method(p.id, pop);",
+                "gml_Object_obj_c_Destroy_0": reads, "gml_Object_obj_b_Destroy_0": "image_index = 1;",
+                "gml_Object_obj_b_Draw_0": "f();"}, False),
+        ):
+            _, _, unsafe = self.rules(texts)
+            self.assertEqual("obj_b" in unsafe, listed, how)
+
+    def test_a_parameter_is_not_a_variable_that_other_code_shares(self):
+        # arg1 of scr_set holds what its caller passes (not followed, see DESIGN), not what scr_other puts in its own
+        _, _, unsafe = self.rules({
+            "gml_GlobalScript_scr_set": "function scr_set(arg0, arg1)\n{\n    f = arg1;\n}",
+            "gml_GlobalScript_scr_other": "function scr_other(arg0, arg1)\n{\n    arg1 = scr_cam;\n    return arg1;\n}",
+            "gml_GlobalScript_scr_cam": "function scr_cam()\n{\n    return camerax();\n}",
+            "gml_Object_obj_mk_Draw_0": "f();",
+        })
+        self.assertEqual(dict(unsafe), {})
 
     def test_drawing_code_that_gives_the_view_another_camera_counts(self):
         # the restore in Post-Draw writes only to the camera that the view still shows: one switched away from while
@@ -929,7 +1106,20 @@ class CameraHooks(unittest.TestCase):
                          r"global\.menuno\s*>\s*0\)\s*\n\s*return false;")
         leash = self.module_function("dronline_leash")
         self.assertRegex(leash, r"var walking = dronline_walking\(\);")
-        self.assertLess(leash.index("if (walking && "), leash.index("x = dro_leash_x"))
+        self.assertRegex(leash, r"var checked = walking && ")
+        self.assertLess(leash.index("if (checked && "), leash.index("x = dro_leash_x"))
+
+    def test_the_leash_takes_back_only_a_step_from_a_frame_it_checked(self):
+        # a cutscene that moves a character off the screen and gives control back: the step from where the character
+        # stood before it is not the player's, so the leash must not take it back. It compares with the position only
+        # if it checked this character in the frame before (global.dro_frame - 1), in the same room.
+        leash = self.module_function("dronline_leash")
+        self.assertRegex(leash, r"if \(checked && dro_leash_frame == global\.dro_frame - 1 && dro_leash_room == room\)")
+        self.assertLess(leash.index("if (checked && "), leash.index("x = dro_leash_x"))
+        stamp = leash.index("dro_leash_frame = checked ? global.dro_frame : -2;")
+        self.assertLess(leash.index("dro_leash_out++"), stamp, "stamped after the checks of this frame")
+        self.assertLess(stamp, leash.index("dro_leash_x = x;\n            dro_leash_y = y;\n        }"))
+        self.assertRegex(leash, r"dro_leash_frame = -2;", "a new character starts with no checked frame")
 
 
 # Made-up scripts in the shape the decompiler prints (a // comment after the arguments), not the game's code.

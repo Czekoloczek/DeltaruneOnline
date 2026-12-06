@@ -21,25 +21,33 @@ reads, create, destroy, random, a call, or only drawn (a variable that nothing b
 logic always sets itself before reading it: harmless). Inheritance counts: a parent's Draw event also runs for its
 children, so the logic of the parent, its ancestors and its descendants can read what it stores. Everything that
 drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is
-what Pre-Draw checks: the user events it runs (also through with (obj_x)), the Destroy and Clean Up events of the
-instances it destroys, the Create events of the instances it creates (and their parents'), a parent's event through
+what Pre-Draw checks: the user events it runs (also through with (obj_x); event_user(n) with a number that is not
+written out can run any of them), the events it runs through event_perform() (events_run: a drawing event run that
+way is that instance's own drawing code, which is read anyway), the Destroy and Clean Up events of the instances it
+destroys, the Create events of the instances it creates (and their parents'), a parent's event through
 event_inherited(), and so on from each of those. A script runs for the instance it is called for, so one called
 inside with (obj_x) runs these for obj_x, and one called in the parentheses, as in with (scr_pick()), for the
-instance that runs the with. What runs for the instances of an object runs for its children's too, each
-in its own version of the event. The object of a new instance is read from its argument (create_targets), also
-through scripts that pass their own parameter on, which are resolved where they are called (unless the script sets
-that parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events
-can't be looked up: that puts the object on the list. A name read as receiver.name counts only where the receiver
-can be the object (its family, other, a variable or an array element). A script that returns a value computed from
-such a variable carries it to its caller (scripts run in the caller's scope); a method (a function kept in a
-variable) that mentions it counts as one that does. A script that returns what a state-changing call gives
-(return instance_create(...)) changes state. script_execute(scr_x, ...) reads as scr_x(...).
+instance that runs the with. What runs for the instances of an object runs for its children's too, each in its own
+version of the event. The object of a new instance is read from its argument (create_targets), also through scripts
+that pass their own parameter on, which are resolved where they are called (unless the script sets that parameter
+itself). An instance the analysis can't name (a variable, other) could be any object, so its events can't be looked
+up: that puts the object on the list, and so does an event that the analysis can't name. A name read as receiver.name
+counts only where the receiver can be the object (its family, other, a variable or an array element). A script that
+returns a value computed from such a variable carries it to its caller (scripts run in the caller's scope); a method
+(a function kept in a variable) that mentions it counts as one that does. A script that returns what a state-changing
+call gives (return instance_create(...)) changes state. script_execute(scr_x, ...) reads as scr_x(...), on the same
+lines (direct_calls).
 
-A function kept in a variable is not followed: a method (f = function() {...}), or a script or method given to a
-variable (g = scr_x, g = f, g = method(self, f), also through other such variables). Where one that drawing code runs
-(called through its variable, also from the scripts and methods it calls, and so on) reads or moves the camera, that
-lists the object. Methods are found by name, whichever object defines them. A function passed to a script as an
-argument, or kept in an array or a struct, is not followed at all.
+A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...})), or a
+script or method given to a variable (g = scr_x, g = f, g = obj_x.f, g = method(inst, f), also through other such
+variables), called through its variable, also from the scripts and functions it calls, and so on. What it makes,
+destroys and runs counts as above, from the function in the variable that the call reads (calls_of: f(), with (obj_x)
+f() and obj_x.f() read that instance's, other.f() any; function_defs: the ones that code puts there), run for the
+instance it is bound to: a method for the one whose code made it, wherever it is called from, method(inst, f) for
+inst (a method or a script), any other script for the caller. Where one
+reads or moves the camera, that lists the object; for that a method is found by name, whichever object defines it. A
+function passed to a script as an argument (a parameter: arg0, arg1, ... hold what each call passes), or kept in an
+array or a struct, is not followed.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -839,6 +847,55 @@ def analyze(texts, parents=None):
                     todo.extend(script_names[t] if t in funcs else method_names[t])
             reached_cache[name] = out
         return reached_cache[name]
+
+    # For what a function kept in a variable makes, destroys and runs, whose variable it is matters too: by name alone,
+    # every object's method of a common name (clean_up) would count for each object that calls its own.
+    fdefs = function_defs(texts, set(funcs))
+    functions_cache = {}
+
+    def functions(name, obj):
+        """(lines, runs_for) for the bodies that a call of `name`, a variable that holds a function, can run when the
+        call reads that variable of an instance of obj (None: one the analysis can't name): the functions put into the
+        variable of obj's family (family(): its ancestors' and descendants' too) or of any instance (function_defs:
+        owner None), also through other variables (name = g: g of the instance that function_defs gives); every
+        function of that name where obj is None. runs_for is the instance the body runs for, as function_defs binds
+        it: VAR, the instance whose variable the call reads; CALLER, the one that makes the call (a script given to a
+        variable runs like a call of it, unless method() binds it); an object; or "?" where the analysis can't name
+        it. A function bound to the instance whose variable it is runs, where the analysis can't name that instance,
+        for one of the object whose code made it (the owner), where that is named."""
+        key = (name, obj)
+        if key not in functions_cache:
+            # (variable, whose variable it is, what an outer method() binds it to), the instances as the call sees them
+            out, todo, seen = [], [(name, VAR, None)], set()
+            while todo:
+                item = todo.pop()
+                if item in seen:
+                    continue
+                seen.add(item)
+                n, holder, bound = item
+                o = obj if holder == VAR else (None if holder == "?" else holder)
+                fam = family(o, parents, children) if o else None
+                for owner, kind, value in fdefs.get(n, ()):
+                    if fam is not None and owner is not None and owner not in fam:
+                        continue    # another object's own variable
+                    if kind == "body" or value[0] in funcs:
+                        # a method, or a script: that runs for its caller, unless method() binds it
+                        if kind == "body":
+                            body, b = value
+                        else:
+                            body, b = script_lines[value[0]], value[2] or CALLER
+                        if bound:
+                            run = bound
+                        elif b != VAR:
+                            run = b
+                        else:
+                            run = holder if o else (owner or "?")
+                        out.append((body, run))
+                    else:
+                        other, h, b = value
+                        todo.append((other, holder if h == VAR else h, bound or (holder if b == VAR else b)))
+            functions_cache[key] = out
+        return functions_cache[key]
     # scripts that make an instance of an object their caller passes (the game's instance_create is one): the
     # argument positions, so that a call names the object
     wrappers = {f: set() for f in funcs}
@@ -878,7 +935,7 @@ def analyze(texts, parents=None):
     LAST_PARENTS.clear()
     LAST_PARENTS.update(parents)
     reach_cache, runs_cache, made_in = {}, {}, {}
-    script_lines = {f: [strip_strings(l) for l in lines] for f, (_, _, lines) in funcs.items()}
+    script_lines = {f: [strip_strings(line) for line in lines] for f, (_, _, lines) in funcs.items()}
 
     def reach_parts(entry):
         """The code that runs with this entry: its lines outside menu-only regions (the own camera is off while they
@@ -886,8 +943,8 @@ def analyze(texts, parents=None):
         if entry not in reach_cache:
             lines = texts[entry].split("\n")
             menu_lines = Body(lines, (), info).scan().menu_lines
-            raw = [l for k, l in enumerate(lines, 1) if k not in menu_lines]
-            live = "\n".join(strip_strings(l) for l in raw)
+            raw = [line for k, line in enumerate(lines, 1) if k not in menu_lines]
+            live = "\n".join(strip_strings(line) for line in raw)
             # the same lines with their strings too (note_menu_sets reads variable_global_set("menuno", ...))
             reach_cache[entry] = (live, sorted(closure(set(CALL.findall(live)) & set(funcs))), "\n".join(raw))
         return reach_cache[entry][:2]
@@ -897,24 +954,27 @@ def analyze(texts, parents=None):
         return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
 
     def runs_of(entry):
-        """(user events, destroyed instances) of the entry's code (reach_parts), with each script it calls read for
-        the instance it is called for (receivers()), not as the entry's own code."""
+        """(events run, destroyed instances, made objects) of the entry's code (reach_parts), with each script and each
+        function kept in a variable that it calls read for the instance it runs for (receivers(), functions()), not as
+        the entry's own code: events_run(), destroyed_objects(), and the objects whose instances it makes
+        (create_targets), "?" for one it can't name. An object that a script's parameter names is decided where the
+        script is called; one that a parameter of a function kept in a variable names can't be."""
         if entry not in runs_cache:
             live, _ = reach_parts(entry)
-            runs_cache[entry] = (user_events(live, script_lines), destroyed_objects(live, script_lines))
+            m = OBJ_EVENT.match(entry)
+            followed = []
+            pairs = receivers(live, script_lines, functions, m.group("obj") if m else None, followed)
+            made = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
+            for kind, x in followed:
+                if kind == "script":
+                    if x not in made_in:
+                        made_in[x] = {r for r in create_targets("\n".join(funcs[x][2]), funcs[x][1], wrappers)
+                                      if not isinstance(r, int)}
+                    made |= made_in[x]
+                else:
+                    made |= {"?" if isinstance(r, int) else r for r in create_targets("\n".join(x), (), wrappers)}
+            runs_cache[entry] = (events_run(pairs), destroyed_objects(pairs), made)
         return runs_cache[entry]
-
-    def made_by(entry):
-        """The objects whose instances the entry's code makes (create_targets), "?" for one it can't name: an object
-        that a script's parameter names is decided where the script is called."""
-        live, fs = reach_parts(entry)
-        out = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
-        for f in fs:
-            if f not in made_in:
-                made_in[f] = {r for r in create_targets("\n".join(funcs[f][2]), funcs[f][1], wrappers)
-                              if not isinstance(r, int)}
-            out |= made_in[f]
-        return out
 
     def chain_of(o):
         out = []
@@ -926,6 +986,18 @@ def analyze(texts, parents=None):
     def event_entry(o, ev):
         """The entry that runs event `ev` for an instance of o: its own, or the nearest ancestor's."""
         return next((e for e in ("gml_Object_%s_%s" % (c, ev) for c in chain_of(o)) if e in texts), None)
+
+    def event_entries(o, ev):
+        """The entries that run event `ev` (events_run()) for an instance of o: "Other_user" stands for every user
+        event, "Type_*" for every event of that type that o or an ancestor has."""
+        if ev == "Other_user":
+            evs = ["Other_%d" % k for k in range(10, 26)]
+        elif ev.endswith("_*"):
+            evs = sorted({OBJ_EVENT.match(e).group("ev") for c in chain_of(o) for e in obj_entries.get(c, ())
+                          if OBJ_EVENT.match(e).group("ev").startswith(ev[:-1])})
+        else:
+            evs = [ev]
+        return [e for e in (event_entry(o, v) for v in evs) if e]
 
     def below(o):
         """o and its descendants: what runs for the instances of o (with (o), instance_destroy(o), or the code's own
@@ -954,12 +1026,14 @@ def analyze(texts, parents=None):
             if obj == "obj_time" and m.group("ev") == "Draw_77":
                 continue    # the patcher puts dronline_cam_end() first in it, so the rest runs with the shared view
             events.append((entry, entry, obj, obj))
-            # what this drawing code runs right away, inside it, and so on: user events (also through with (obj_x)),
-            # the Destroy and Clean Up events of instances it destroys, the Create events of instances it creates
-            # (and their parents'), and a parent's event through event_inherited(). What runs for the instances of
-            # an object runs for its children's instances too. What they find counts for this object, whose
-            # presence is checked in Pre-Draw. An instance the analysis can't name (a variable, other) could be any
-            # object, so its events can't be looked up: that puts this object on the list.
+            # what this drawing code runs right away, inside it, and so on (also through the scripts and the functions
+            # kept in variables that it calls): the events it runs (event_user(), event_perform(); also through
+            # with (obj_x)), the Destroy and Clean Up events of instances it destroys,
+            # the Create events of instances it creates (and their parents'), and a parent's event through
+            # event_inherited(). What runs for the instances of an object runs for its children's instances too.
+            # What they find counts for this object, whose presence is checked in Pre-Draw. An instance the analysis
+            # can't name (a variable, other) could be any object, so its events can't be looked up: that puts this
+            # object on the list, and so does an event it can't name.
             src = entry[len("gml_Object_"):]
             made_all = set()
             todo, seen = [(entry, obj)], {(entry, obj)}
@@ -971,13 +1045,16 @@ def analyze(texts, parents=None):
                     todo.append((e, owner))
             while todo:
                 cur, owner = todo.pop(0)
-                run, destroyed = runs_of(cur)
-                for target, k in sorted(run, key=str):
-                    if target == "?":
-                        unknown[obj].append(("call event_user", "event_user(%s) of an instance (%s)" % (k, cur)))
+                run, destroyed, made_here = runs_of(cur)
+                for target, ev in sorted(run, key=str):
+                    if target == "?" or ev == "?":
+                        unknown[obj].append(("call event", "%s of %s (%s)" % (
+                            "an event it can't name" if ev == "?" else ev,
+                            "an instance" if target == "?" else target or "its own instance", cur)))
                         continue
                     for o in below(target or owner):
-                        add(event_entry(o, "Other_%d" % (10 + int(k))), "run from", target or owner)
+                        for e in event_entries(o, ev):
+                            add(e, "run from", target or owner)
                 for target in sorted(destroyed, key=str):
                     if target == "?":
                         unknown[obj].append(("destroy", "instance_destroy of an instance (%s)" % cur))
@@ -985,7 +1062,7 @@ def analyze(texts, parents=None):
                     for o in below(target or owner):
                         for ev in ("Destroy_0", "CleanUp_0"):
                             add(event_entry(o, ev), "destroyed from", target or owner)
-                for made in sorted(made_by(cur)):
+                for made in sorted(made_here):
                     if made == "?":
                         unknown[obj].append(("create", "an instance of an object (%s)" % cur))
                         continue
@@ -1157,21 +1234,27 @@ DOT_READ = re.compile(r"(?:\b([A-Za-z_]\w*)|\])\s*\.\s*([A-Za-z_]\w*)")
 INHERITED = re.compile(r"\bevent_inherited\s*\(")
 
 
-METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*function\b")
+# a method made on the line: name = function(...) {...}, or name = method(inst, function(...) {...}), bound to inst
+METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:method\s*\((?P<bind>.*?),\s*)?function\b")
 SCRIPT_EXECUTE = re.compile(r"\bscript_execute\s*\(\s*([A-Za-z_]\w*)\s*(?:,\s*|(?=\)))")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
+# a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller
+# passes, which the analysis does not follow, and is no variable that other code shares
+PARAM = re.compile(r"arg(?:ument)?\d+")
 
 
 def direct_calls(text):
-    """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes."""
-    return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(", text)
+    """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes. A line break inside
+    what it replaces stays, so that every line keeps its number: the patcher fixes the lines by their numbers."""
+    return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(" + "\n" * m.group(0).count("\n"), text)
 
 
 def function_refs(texts, known):
     """name -> the functions (of `known`: methods and scripts) that a variable of that name can hold: one given a
     function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)), also through other such
-    variables (g = f). By name, like the methods themselves (method_bodies)."""
+    variables (g = f). By name, like the methods themselves (method_bodies). A parameter (arg0, arg1, ...) holds what
+    the caller passes, which is not followed, and is not shared with other functions' parameters of that name."""
     given = defaultdict(set)
     for text in texts.values():
         for line in text.split("\n"):
@@ -1184,8 +1267,9 @@ def function_refs(texts, known):
                 args = split_top(w.group(1))
                 value = unwrap(args[1]) if len(args) == 2 else ""
             r = REF_VALUE.fullmatch(value)
-            if r:
-                given[m.group("lhs").split(".")[-1].strip()].add(r.group(1))
+            name = m.group("lhs").split(".")[-1].strip()
+            if r and not PARAM.fullmatch(name) and not ("." not in value and PARAM.fullmatch(r.group(1))):
+                given[name].add(r.group(1))
     refs = {}
     grew = True
     while grew:
@@ -1198,64 +1282,228 @@ def function_refs(texts, known):
     return refs
 
 
+def method_body(lines, i):
+    """The body of the method that line i makes (name = function(...)): the lines after it down to its closing brace,
+    which the decompiler puts at the line's own depth (the opening one stands there too)."""
+    ind = len(lines[i]) - len(lines[i].lstrip(" "))
+    body = []
+    for line in lines[i + 1:]:
+        if line.strip() and (len(line) - len(line.lstrip(" "))) <= ind and line.strip() != "{":
+            break
+        body.append(line)
+    return body
+
+
 def method_bodies(texts):
-    """name -> list of bodies (lines) of every `name = function(...) { ... }` in any code entry (methods kept in
-    variables, which split_functions does not see)."""
+    """name -> list of bodies (lines) of every `name = function(...) { ... }` (also inside method(inst, ...)) in any
+    code entry (methods kept in variables, which split_functions does not see)."""
     out = defaultdict(list)
     for text in texts.values():
         lines = text.split("\n")
         for i, line in enumerate(lines):
             m = METHOD_DEF.search(strip_strings(line))
-            if not m:
-                continue
-            ind = len(line) - len(line.lstrip(" "))
-            body = []
-            for l in lines[i + 1:]:
-                if l.strip() and (len(l) - len(l.lstrip(" "))) <= ind and l.strip() not in ("{",):
-                    if l.strip().startswith("}"):
-                        break
-                    break
-                body.append(l)
-            out[m.group(1)].append(body)
+            if m:
+                out[m.group(1)].append(method_body(lines, i))
     return out
 
 
-def receivers(text, scripts=None):
+# the instance whose variable a call of a function kept in a variable reads, and the one that makes the call (see
+# function_defs() and calls_of())
+VAR, CALLER = "<the variable's instance>", "<the caller>"
+
+
+def method_binding(arg, lhs, own, made):
+    """What method(arg, f) on a line that puts it into the variable lhs (its parts, see function_defs()) binds f to:
+    made, the self of that line, for self, id or undefined; VAR for inst.f = method(inst.id, f), the instance whose
+    variable it is; the object for obj_x; "?" for an instance the analysis can't name."""
+    b = re.sub(r"\s+", "", unwrap(arg))
+    if b in ("self", "id", "undefined"):
+        return made
+    if not own and b in (".".join(lhs[:-1]), ".".join(lhs[:-1]) + ".id"):
+        return VAR
+    return b if re.fullmatch(r"obj_\w+", b) else "?"
+
+
+def function_defs(texts, scripts):
+    """name -> [(owner, kind, value)] for every function that code puts into a variable of that name: what a call of
+    the variable can run, and for which instance. The owner is the object whose instances get the variable: the object
+    whose event code sets name or self.name outside any with-block, the object of with (obj_x) or of obj_x.name; None
+    where it can be any instance's (a script, which runs for its caller; other.name, inst.name, global.name; a
+    with-block over an instance the analysis can't name). A method runs for the instance that was self where it was
+    made, wherever it is called from (it is bound to that one), method(inst, f) binds f to inst (also self or
+    undefined: the self of that line), and a script runs for the instance that calls it. So:
+      ("body", (lines, bound)) for a method made there (name = function(...) {...}; its lines without their strings),
+        bound to VAR, the instance whose variable it is (name = ..., self.name = ...: the same one), or else to the
+        instance whose code makes it (obj_x.name = ..., other.name = ...): its object, "?" where the analysis can't
+        name it; one made inside method(inst, function(...) {...}) is bound to what method() binds it to;
+      ("ref", (other, holder, bound)) for a function given by another name (name = scr_x, name = g, name = obj_x.g,
+        name = method(inst, g)): a script, or the function in the variable `other` of holder (VAR, an object, "?"),
+        bound None where it keeps its own binding, otherwise what method() binds it to (VAR, an object, "?").
+    Kept only where the value can be a function (`scripts`, or a variable that holds one, also through other
+    variables)."""
+    found = defaultdict(list)
+    for entry, text in texts.items():
+        m = OBJ_EVENT.match(entry)
+        obj = m.group("obj") if m else None
+        lines = text.split("\n")
+        for i, s, recv in with_scan(lines):
+            here = obj if recv is None else (None if recv == "?" else recv)   # the instance the line runs for
+            plain = strip_strings(s)
+            d = METHOD_DEF.search(plain)
+            if d:
+                lhs = re.sub(r"\s+", "", plain[:d.end(1)])
+                lhs = lhs.split(".") if "." in lhs else [d.group(1)]     # var f = function: the line's own
+            else:
+                a = match_assign(plain)
+                if not a or a.group("op") != "=" or "[" in a.group("lhs"):
+                    continue
+                lhs = re.sub(r"\s+", "", a.group("lhs")).split(".")
+            if len(lhs) == 1 and PARAM.fullmatch(lhs[0]):
+                continue
+            own = len(lhs) == 1 or (len(lhs) == 2 and lhs[0] == "self")      # a variable of the line's instance
+            owner = here if own else (lhs[0] if len(lhs) == 2 and re.fullmatch(r"obj_\w+", lhs[0]) else None)
+            made = VAR if own else (here or "?")     # self where the line runs
+            if d:
+                bound = made if d.group("bind") is None else method_binding(d.group("bind"), lhs, own, made)
+                found[lhs[-1]].append((owner, "body", ([strip_strings(x) for x in method_body(lines, i)], bound)))
+                continue
+            value = unwrap(a.group("rhs"))
+            bound = None
+            w = METHOD_WRAP.fullmatch(value)
+            if w:
+                args = split_top(w.group(1))
+                if len(args) != 2:
+                    continue
+                bound = method_binding(args[0], lhs, own, made)
+                value = unwrap(args[1])
+            r = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)", value)
+            if r and not (r.group(1) is None and PARAM.fullmatch(r.group(2))):
+                via = r.group(1)
+                holder = made if via in (None, "self") else (via if re.fullmatch(r"obj_\w+", via) else "?")
+                found[lhs[-1]].append((owner, "ref", (r.group(2), holder, bound)))
+    # keep what can hold a function: a method, a script, or a variable given one of those (and so on)
+    holds = {n for n, defs in found.items() if any(k == "body" for _, k, _ in defs)}
+    grew = True
+    while grew:
+        grew = False
+        for n, defs in found.items():
+            if n not in holds and any(k == "ref" and (v[0] in scripts or v[0] in holds) for _, k, v in defs):
+                holds.add(n)
+                grew = True
+    return {n: [d for d in defs if d[1] == "body" or d[2][0] in scripts or d[2][0] in holds]
+            for n, defs in found.items() if n in holds}
+
+
+WITH_LINE = re.compile(r"^with\s*\((.*)\)\s*$")
+
+
+def with_scan(lines, recv=None):
+    """(index, line, receiver) for the non-empty lines of this code (stripped), where the receiver is the instance the
+    line runs for: recv outside any with-block, the object inside with (obj_x), and "?" inside a with-block over an
+    instance the code can't name. The with line itself runs for the enclosing receiver; only its block runs for the
+    target."""
+    withs = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        ind = len(line) - len(line.lstrip(" "))
+        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
+            withs.pop()
+        cur = withs[-1][1] if withs else recv
+        yield i, s, cur
+        m = WITH_LINE.match(s)
+        if m:
+            t = instance_target(m.group(1))
+            withs.append((ind, cur if t is None else t))    # self inside a with-block
+
+
+def calls_of(s, cur):
+    """(name, via) for the calls on this line, where via is the instance whose variable the call reads, for a function
+    kept in a variable: cur (the instance the line runs for, see with_scan) for name(...) and self.name(...), the
+    object for obj_x.name(...), and "?" for any other (other.name(...), inst.name(...), a[0].name(...))."""
+    out = []
+    for m in CALL.finditer(s):
+        before = re.sub(r"\s*\.\s*", ".", s[:m.start()].rstrip())
+        if not before.endswith("."):
+            out.append((m.group(1), cur))
+            continue
+        p = re.search(r"(?<![.\w])([A-Za-z_]\w*)\.$", before)
+        word = p.group(1) if p else ""
+        out.append((m.group(1), cur if word == "self" else (word if re.fullmatch(r"obj_\w+", word) else "?")))
+    return out
+
+
+def receivers(text, scripts=None, functions=None, own=None, followed=None):
     """(receiver, line) for the lines of this code and of the scripts it calls (scripts: name -> lines), where the
-    receiver is the instance the line runs for: None for the code's own instance, the object inside with (obj_x),
-    and "?" inside a with-block over an instance the code can't name. The with line itself runs for the enclosing
-    receiver, so a script called in with (scr_pick()) runs for it, not for what it picks. A script runs for the
-    instance it is called for, so a call inside with (obj_x) reads the script for obj_x; each script is read once
-    per receiver."""
+    receiver is the instance the line runs for (with_scan): None for the code's own instance, so a script called in
+    with (scr_pick()) runs for it, not for what it picks. A script runs for the instance that calls it, so a call
+    inside with (obj_x) reads the script for obj_x; each script is read once per receiver. functions(name, obj),
+    where given, are the (lines, runs_for) of the functions that a call of a variable can run when it reads that
+    variable of an instance of obj (own for the code's own instance, None for one the analysis can't name; calls_of
+    says whose variable a call reads): they are read the same way, for the instance that runs_for gives (VAR: the one
+    whose variable the call reads, CALLER: the one that calls). followed, where given, gets ("script", name) and
+    ("function", lines) for every one read."""
     out, todo, seen = [], [(text.split("\n"), None)], set()
     while todo:
         lines, recv = todo.pop()
-        withs = []
-        for line in lines:
-            s = line.strip()
-            if not s:
-                continue
-            ind = len(line) - len(line.lstrip(" "))
-            while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
-                withs.pop()
-            cur = withs[-1][1] if withs else recv
-            # the expression of a with line runs for the enclosing receiver; only the block runs for the target
+        for _, s, cur in with_scan(lines, recv):
             out.append((cur, s))
-            for name in CALL.findall(s):
-                if scripts and name in scripts and (name, cur) not in seen:
-                    seen.add((name, cur))
+            for name, via in calls_of(s, cur):
+                if (name, via, cur) in seen:
+                    continue
+                seen.add((name, via, cur))
+                if scripts and name in scripts:
                     todo.append((scripts[name], cur))
-            m = re.match(r"^with\s*\((.*)\)\s*$", s)
-            if m:
-                t = instance_target(m.group(1))
-                withs.append((ind, cur if t is None else t))    # self inside a with-block
+                    if followed is not None:
+                        followed.append(("script", name))
+                elif functions is not None:
+                    for body, run in functions(name, own if via is None else (None if via == "?" else via)):
+                        todo.append((body, via if run == VAR else (cur if run == CALLER else run)))
+                        if followed is not None:
+                            followed.append(("function", body))
     return out
 
 
-def user_events(text, scripts=None):
-    """(object or None, n) for every event_user(n) that this code and the scripts it calls run (receivers()): None
-    for the code's own instance, the object inside with (obj_X), and "?" inside a with-block over anything else."""
-    return {(recv, k) for recv, s in receivers(text, scripts) for k in re.findall(r"\bevent_user\s*\(\s*(\d+)\s*\)", s)}
+# event_perform(type, number) runs one event of the instance: the event types and the numbers the constants stand for,
+# as the exported code names the events (Other_10 is user event 0: event_user(0))
+PERFORM_TYPES = dict({"ev_create": "Create", "ev_destroy": "Destroy", "ev_alarm": "Alarm", "ev_step": "Step",
+                      "ev_other": "Other", "ev_draw": "Draw", "ev_cleanup": "CleanUp"},
+                     **{"0": "Create", "1": "Destroy", "2": "Alarm", "3": "Step", "7": "Other", "8": "Draw",
+                        "12": "CleanUp"})
+PERFORM_NUMBERS = dict({"ev_step_normal": 0, "ev_step_begin": 1, "ev_step_end": 2, "ev_outside": 0, "ev_boundary": 1,
+                        "ev_game_start": 2, "ev_game_end": 3, "ev_room_start": 4, "ev_room_end": 5,
+                        "ev_animation_end": 7, "ev_end_of_path": 8, "ev_draw_normal": 0, "ev_gui": 64,
+                        "ev_draw_begin": 72, "ev_draw_end": 73, "ev_gui_begin": 74, "ev_gui_end": 75,
+                        "ev_draw_pre": 76, "ev_draw_post": 77}, **{"ev_user%d" % k: 10 + k for k in range(16)})
+
+
+def events_run(pairs):
+    """(receiver, event) for every event that these lines (receivers()) run through event_user() and event_perform():
+    the event as the exported code names it (Other_10 for event_user(0)), "Other_user" for event_user() with a number
+    that is not written out (any user event), "Type_*" for any event of a type, and "?" for an event the analysis can't
+    name. A drawing event run that way is left out: it is the instance's own drawing code, which the analysis reads
+    for that instance's object anyway, and the instance exists while it runs."""
+    out = set()
+    for recv, s in pairs:
+        for name, args in call_args(s):
+            parts = [unwrap(a) for a in split_top(args)]
+            if name == "event_user":
+                n = parts[0]
+                out.add((recv, "Other_%d" % (10 + int(n)) if re.fullmatch(r"\d+", n) else "Other_user"))
+            elif name == "event_perform":
+                kind = PERFORM_TYPES.get(parts[0])
+                n = parts[1] if len(parts) > 1 else ""
+                n = str(PERFORM_NUMBERS[n]) if n in PERFORM_NUMBERS else n
+                if kind is None:
+                    out.add((recv, "?"))
+                elif not re.fullmatch(r"\d+", n):
+                    out.add((recv, kind + "_*"))
+                elif "%s_%s" % (kind, n) not in DRAW_EVENTS:
+                    out.add((recv, "%s_%s" % (kind, n)))
+            elif name.startswith("event_perform_"):
+                out.add((recv, "?"))    # another object's event, or an asynchronous one
+    return out
 
 
 def instance_target(expr):
@@ -1267,12 +1515,12 @@ def instance_target(expr):
     return None if e in ("self", "id", "") else "?"
 
 
-def destroyed_objects(text, scripts=None):
-    """The objects whose instances this code and the scripts it calls destroy (receivers()): None for the code's own
-    instance (instance_destroy(), also of self or id, outside a with-block), the object named in with (obj_x) or
+def destroyed_objects(pairs):
+    """The objects whose instances these lines (receivers()) destroy: None for the code's own instance
+    (instance_destroy(), also of self or id, outside a with-block), the object named in with (obj_x) or
     instance_destroy(obj_x), and "?" for an instance the code can't name, whose Destroy event can't be looked up."""
     out = set()
-    for recv, s in receivers(text, scripts):
+    for recv, s in pairs:
         for name, args in call_args(s):
             if name == "instance_destroy":
                 tgt = instance_target(split_top(args)[0])

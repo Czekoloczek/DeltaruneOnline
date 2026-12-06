@@ -710,9 +710,12 @@ function dronline_chara(p)
 // off the screen, where nobody sees their character, not even its own player. With the leash, a step that takes such
 // a character further out of the view is taken back, and a character that the view left behind (fully out of view
 // for a second, because Kris walked on) is put next to Kris, where it would stand when following him. This is game
-// logic: it changes positions, so it must be the same on every machine. It reads only the shared camera and the
-// positions, once per frame at the start of obj_time's Begin Step (dronline_step), in the overworld only (no battle,
-// menu, textbox or cutscene: dronline_walking), and the host decides whether it is on (session flags, bit 1).
+// logic: it changes positions, so it must be the same on every machine. It reads only the shared camera, the
+// positions and the frame number, once per frame at the start of obj_time's Begin Step (dronline_step), in the
+// overworld only (no battle, menu, textbox or cutscene: dronline_walking), and the host decides whether it is on
+// (session flags, bit 1). A step is what moved the character since the start of the previous frame, and only a frame
+// that the leash checked too counts: whatever moved it in a frame without the check (a cutscene that moves it and
+// gives control back, say) is not taken back.
 function dronline_leash()
 {
     if (!global.dro_leash || !global.dro_net || global.dro_connecting || global.dro_obj_cater < 0)
@@ -730,15 +733,20 @@ function dronline_leash()
     {
         if (variable_instance_exists(id, "controls") && controls >= 1)
         {
-            if (!variable_instance_exists(id, "dro_leash_room"))
+            if (!variable_instance_exists(id, "dro_leash_frame"))
             {
+                dro_leash_frame = -2;   // the frame the leash last checked this character in (-2: none yet)
                 dro_leash_room = -1;
                 dro_leash_out = 0;
                 dro_leash_x = x;
                 dro_leash_y = y;
             }
             var shown = visible && image_alpha != 0 && !(variable_instance_exists(id, "fun") && fun);
-            if (walking && shown && dro_leash_room == room && vw > 0 && vh > 0)
+            var checked = walking && shown && vw > 0 && vh > 0;
+            // the step since the start of the previous frame counts only if the leash checked that frame too, in this
+            // room: in a frame without the check (a cutscene, a menu, a hidden character, nobody steering it, the leash
+            // waiting) something else may have moved the character, and that is not taken back
+            if (checked && dro_leash_frame == global.dro_frame - 1 && dro_leash_room == room)
             {
                 // a step outwards past an edge is taken back, on that axis only; steps back in are free. One axis
                 // back and the other not is a place where the character never stood: it is kept only if no wall is
@@ -771,6 +779,7 @@ function dronline_leash()
             {
                 dro_leash_out = 0;
             }
+            dro_leash_frame = checked ? global.dro_frame : -2;
             dro_leash_room = room;
             dro_leash_x = x;
             dro_leash_y = y;
