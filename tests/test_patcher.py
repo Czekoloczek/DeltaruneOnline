@@ -351,6 +351,17 @@ class CameraRules(unittest.TestCase):
         })
         self.assertIn("obj_mk", unsafe)
 
+    def test_method_called_while_drawing_that_moves_the_camera_counts(self):
+        # the restore in Post-Draw would undo the move on a machine with the own view on, and only there
+        def rules(body):
+            return self.rules({
+                "gml_Object_obj_ctl_Create_0": "shake = function()\n{\n%s};" % body,
+                "gml_Object_obj_mk_Draw_0": "shake();",
+            })[2]
+        for body in ("    camera_set_view_pos(view_camera[0], 0, 0);\n", "    __view_set(e__VW.XView, 0, 320);\n"):
+            self.assertIn("obj_mk", rules(body), body)
+        self.assertEqual(dict(rules("    image_index = 1;\n")), {}, "a method that leaves the camera alone")
+
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",
@@ -810,21 +821,27 @@ class CameraRules(unittest.TestCase):
 class CameraHooks(unittest.TestCase):
     def test_creates_missing_events(self):
         t = {}
-        dp.camera_hooks(t)
+        dp.camera_hooks(t, {"obj_mk": "obj_base"})
         self.assertEqual(t[dp.HOOK_PREDRAW], "dronline_cam_begin();\n")
         self.assertEqual(t[dp.HOOK_POSTDRAW], "dronline_cam_end();\n")
 
+    def test_a_created_event_runs_the_one_obj_time_inherits(self):
+        # without its own event obj_time runs its parent's; the created one must not drop that, camera=shared or not
+        t = {}
+        dp.camera_hooks(t, {"obj_time": "obj_base"})
+        self.assertEqual(t[dp.HOOK_PREDRAW], "dronline_cam_begin();\nevent_inherited();\n")
+        self.assertEqual(t[dp.HOOK_POSTDRAW], "dronline_cam_end();\nevent_inherited();\n")
+
     def test_goes_before_existing_code(self):
-        # an exit in the existing event must not skip moving or restoring the shared camera
+        # an exit in the existing event must not skip moving or restoring the shared camera; whether an existing
+        # event runs the inherited one is the game's own code's choice
         t = {
             dp.HOOK_PREDRAW: "if (skip)\n    exit;\nshadow_draw();\n",
             dp.HOOK_POSTDRAW: "if (a)\n    exit;\ndraw_x();\n",
         }
-        dp.camera_hooks(t)
-        self.assertTrue(t[dp.HOOK_PREDRAW].startswith("dronline_cam_begin();\n"))
-        self.assertTrue(t[dp.HOOK_PREDRAW].endswith("shadow_draw();\n"))
-        self.assertTrue(t[dp.HOOK_POSTDRAW].startswith("dronline_cam_end();\n"))
-        self.assertTrue(t[dp.HOOK_POSTDRAW].endswith("draw_x();\n"))
+        dp.camera_hooks(t, {"obj_time": "obj_base"})
+        self.assertEqual(t[dp.HOOK_PREDRAW], "dronline_cam_begin();\nif (skip)\n    exit;\nshadow_draw();\n")
+        self.assertEqual(t[dp.HOOK_POSTDRAW], "dronline_cam_end();\nif (a)\n    exit;\ndraw_x();\n")
 
     def test_an_open_menu_keeps_the_shared_view(self):
         # the analysis lets drawing code under a menu check (camera_scan.MENU_TERM: global.menuno above 0) stay as it

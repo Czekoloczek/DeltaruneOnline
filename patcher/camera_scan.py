@@ -983,9 +983,9 @@ def analyze(texts, parents=None):
             drawn_cache[key] = ok
         return drawn_cache[key]
 
-    method_reads = {}
+    method_cam = {}     # name -> whether a body reads or moves the camera
     for name, bodies in methods.items():
-        method_reads[name] = any(Body(b, (), info).scan().reads for b in bodies)
+        method_cam[name] = any(s.reads or s.writes for s in (Body(b, (), info).scan() for b in bodies))
 
     method_words = {name: set(WORD.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
                     for name, bodies in methods.items()}
@@ -996,18 +996,19 @@ def analyze(texts, parents=None):
         """The hits of one entry and its menu-only lines (the same for every object whose drawing code runs it)."""
         if entry not in entry_hits:
             b = Body(texts[entry].split("\n"), (), info).scan()
-            # a method (a function kept in a variable) that drawing code calls and whose body reads the camera: its
-            # effects are not followed, so the object counts as unsafe
+            # a method (a function kept in a variable) that drawing code calls and whose body reads or moves the
+            # camera: its effects are not followed, so the object counts as unsafe (a move made while the own view is
+            # on would be undone by the restore in Post-Draw on this machine only)
             called = closure(set(CALL.findall(strip_strings(texts[entry]))) & set(funcs))
             script_calls = set().union(*(set(CALL.findall(strip_strings("\n".join(funcs[f][2])))) for f in called)) \
                 if called else set()
             for n, line in enumerate(texts[entry].split("\n"), 1):
                 t = strip_strings(line)
                 for name in CALL.findall(t):
-                    if name in method_reads and method_reads[name] and name not in funcs:
+                    if method_cam.get(name) and name not in funcs:
                         b.hits.append(("store", n, "call " + name, t.strip(), "method", False))
             for name in sorted(script_calls):
-                if name in method_reads and method_reads[name] and name not in funcs:
+                if method_cam.get(name) and name not in funcs:
                     b.hits.append(("store", 0, "call " + name, "(in a script this code calls)", "method", False))
             entry_hits[entry] = (b.hits, b.menu_lines)
         return entry_hits[entry]

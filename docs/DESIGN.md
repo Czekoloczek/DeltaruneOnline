@@ -530,9 +530,10 @@ even its own player. There are three answers, and each can be turned on or off:
   is open (`global.menuno` above 0, checked on its own, since the analysis below relies on it). The own
   view exists only while the game draws: obj_time's Pre-Draw moves the view (`dronline_cam_begin`; the game itself
   moves the view in Pre-Draw for its sun shadows, and obj_time has no Pre-Draw in Chapter 5, so the importer
-  creates one) and obj_time's Post-Draw puts the shared position back (`dronline_cam_end`, also called defensively
-  at the start of the next Begin Step). A camera that follows an instance (the game sets one with
-  `camera_set_view_target` in its dash and platforming sections) is moved by the engine itself, maybe after
+  creates one; a created event would replace one that obj_time inherits, so where obj_time has a parent it calls
+  `event_inherited()` after the hook) and obj_time's Post-Draw puts the shared position back (`dronline_cam_end`,
+  also called defensively at the start of the next Begin Step). A camera that follows an instance (the game sets
+  one with `camera_set_view_target` in its dash and platforming sections) is moved by the engine itself, maybe after
   Pre-Draw, so the own view stays shared while one is set. So it does while the own character is hidden: in climbing
   sections the mod hides the party members and gives the players other objects to steer. There is still one view, so every Draw event runs once
   per frame. (A real
@@ -557,8 +558,8 @@ even its own player. There are three answers, and each can be turned on or off:
   scripts that pass their own parameter on (the game's `instance_create` is one), which are resolved where they
   are called; where such a script sets that parameter itself, the objects it sets it to count too, and anything
   else lists the object. What it finds there counts for the object whose drawing code ran them, also when they are
-  reached through the scripts that drawing code calls. A method (a
-  function kept in a variable) that drawing code calls and whose body reads the camera is not followed: it lists
+  reached through the scripts that drawing code calls. A method (a function kept in a variable) that drawing
+  code calls and whose body reads or moves the camera is not followed: it lists
   the object, and so does a user event run on, or the destruction or creation of, an instance it can't name (a
   variable, `other`, an object number the decompiler left as a number), since its events can't be looked up. A
   script that answers under a camera condition ("is this on screen?") counts as a camera read, one that returns

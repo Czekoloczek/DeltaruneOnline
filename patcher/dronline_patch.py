@@ -170,11 +170,14 @@ def heart_hooks(texts):
     return gen, note
 
 
-def camera_hooks(texts):
+def camera_hooks(texts, parents):
     """Puts the own-camera calls first in obj_time's Pre-Draw and Post-Draw; creates the events that obj_time lacks
-    (the importer adds an event for a new gml_Object_<object>_<event> entry)."""
-    texts[HOOK_PREDRAW] = "dronline_cam_begin();\n" + texts.get(HOOK_PREDRAW, "")
-    texts[HOOK_POSTDRAW] = "dronline_cam_end();\n" + texts.get(HOOK_POSTDRAW, "")
+    (the importer adds an event for a new gml_Object_<object>_<event> entry). A created event replaces the one that
+    obj_time would inherit, so where obj_time has a parent (parents: object -> parent) it runs that one after the
+    call (event_inherited()), as the game did without the event."""
+    inherited = "event_inherited();\n" if "obj_time" in parents else ""
+    for name, call in ((HOOK_PREDRAW, "dronline_cam_begin();\n"), (HOOK_POSTDRAW, "dronline_cam_end();\n")):
+        texts[name] = call + (texts[name] if name in texts else inherited)
 # Immortal SOUL (immortal= in dronline.ini, see "immortal SOUL" in scr_dronline.gml): a test aid. Chapter 5's damage
 # scripts all lower global.hp and end with the game-over check (no party member above 0 HP -> scr_gameover); the
 # bullets reach them through obj_collidebullet's User Event 5. While immortal, each of them returns at once, so HP
@@ -565,7 +568,7 @@ def patch(a, work):
     if not parents:
         cam_note += "; UndertaleModTool found no object with a parent"
     heart_gml, heart_note = heart_hooks(texts)
-    camera_hooks(texts)
+    camera_hooks(texts, parents)
     immortal_gml, immortal_note = immortal_hooks(texts)
     soul_note = soul_alpha(texts)
     for name, new in texts.items():
