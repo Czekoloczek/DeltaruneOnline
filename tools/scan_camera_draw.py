@@ -15,9 +15,9 @@ one the patcher makes (patcher/camera_scan.py, decide()):
 One line can have more than one decision (a value that gets fixed and a call on the same line that is unsafe): the
 summary counts the lines of each decision on their own.
 --all also shows the harmless lines; --objects prints one line per object that keeps the own camera off.
-Like the patcher, it needs a readable _object_parents.tsv: without one the patcher stops the build, so this stops
-too. --partial analyses such a folder anyway, without (or with half) the inheritance; that output is not the
-patcher's decision.
+Like the patcher, it needs a readable _object_parents.tsv (an empty one means that no object has a parent): without
+one the patcher stops the build, so this stops too. --partial analyses such a folder anyway, without (or with
+half) the inheritance; that output is not the patcher's decision.
 The analysis itself is patcher/camera_scan.py (its docstring explains the rules).
 """
 import os

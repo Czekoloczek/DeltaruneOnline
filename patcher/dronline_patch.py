@@ -548,7 +548,8 @@ def patch(a, work):
     try:
         # strict: without the inheritance (export_code.csx writes it) the analysis would miss what parents and
         # children read, and a build that leaves it out would differ from the other players' builds of the same
-        # files (the handshake refuses that), so a missing or unreadable file stops the build
+        # files (the handshake refuses that), so a missing or unreadable file stops the build; an empty one is a game
+        # where no object has a parent
         parents = camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv"), strict=True)
     except (OSError, UnicodeDecodeError, ValueError) as e:
         raise SystemExit("own camera: %s: %s. A data.win built without the object parents would differ from the "
@@ -561,6 +562,8 @@ def patch(a, work):
     except Exception as e:  # depends only on the decompiled code, so every build of the same files falls back alike
         cam_gml = camera_scan.UNSAFE_ALWAYS
         cam_note = "analysis failed (%s: %s), so camera=own keeps the shared view everywhere" % (type(e).__name__, e)
+    if not parents:
+        cam_note += "; UndertaleModTool found no object with a parent"
     heart_gml, heart_note = heart_hooks(texts)
     camera_hooks(texts)
     immortal_gml, immortal_note = immortal_hooks(texts)

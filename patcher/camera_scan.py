@@ -24,7 +24,8 @@ drawing code runs right away is read too, and what it finds there counts for the
 what Pre-Draw checks: the user events it runs (also through with (obj_x)), the Destroy and Clean Up events of the
 instances it destroys, the Create events of the instances it creates (and their parents'), a parent's event through
 event_inherited(), and so on from each of those. A script runs for the instance it is called for, so one called
-inside with (obj_x) runs these for obj_x. What runs for the instances of an object runs for its children's too, each
+inside with (obj_x) runs these for obj_x, and one called in the parentheses, as in with (scr_pick()), for the
+instance that runs the with. What runs for the instances of an object runs for its children's too, each
 in its own version of the event. The object of a new instance is read from its argument (create_targets), also
 through scripts that pass their own parameter on, which are resolved where they are called (unless the script sets
 that parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events
@@ -1084,8 +1085,10 @@ def method_bodies(texts):
 def receivers(text, scripts=None):
     """(receiver, line) for the lines of this code and of the scripts it calls (scripts: name -> lines), where the
     receiver is the instance the line runs for: None for the code's own instance, the object inside with (obj_x),
-    and "?" inside a with-block over an instance the code can't name. A script runs for the instance it is called
-    for, so a call inside with (obj_x) reads the script for obj_x; each script is read once per receiver."""
+    and "?" inside a with-block over an instance the code can't name. The with line itself runs for the enclosing
+    receiver, so a script called in with (scr_pick()) runs for it, not for what it picks. A script runs for the
+    instance it is called for, so a call inside with (obj_x) reads the script for obj_x; each script is read once
+    per receiver."""
     out, todo, seen = [], [(text.split("\n"), None)], set()
     while todo:
         lines, recv = todo.pop()
@@ -1098,16 +1101,16 @@ def receivers(text, scripts=None):
             while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
                 withs.pop()
             cur = withs[-1][1] if withs else recv
-            m = re.match(r"^with\s*\((.*)\)\s*$", s)
-            if m:
-                t = instance_target(m.group(1))
-                withs.append((ind, cur if t is None else t))    # self inside a with-block
-                continue
+            # the expression of a with line runs for the enclosing receiver; only the block runs for the target
             out.append((cur, s))
             for name in CALL.findall(s):
                 if scripts and name in scripts and (name, cur) not in seen:
                     seen.add((name, cur))
                     todo.append((scripts[name], cur))
+            m = re.match(r"^with\s*\((.*)\)\s*$", s)
+            if m:
+                t = instance_target(m.group(1))
+                withs.append((ind, cur if t is None else t))    # self inside a with-block
     return out
 
 
@@ -1348,10 +1351,11 @@ def load_folder(folder):
 
 
 def read_parents(path, strict=False):
-    """object -> parent, from the _object_parents.tsv that patcher/utmt/export_code.csx writes. strict (the patcher):
-    a missing, unreadable or empty file, or a line that is not object<TAB>parent, raises, and the patcher stops
-    instead of trusting half an analysis (whose data.win would also differ from the other players' builds).
-    Otherwise (the CLI) such a file gives what could be read."""
+    """object -> parent, from the _object_parents.tsv that patcher/utmt/export_code.csx writes. It writes the file
+    whole or not at all (under a temporary name, then renamed), so an empty one is a game where no object has a
+    parent. strict (the patcher): a missing or unreadable file, or a line that is not object<TAB>parent, raises, and
+    the patcher stops instead of trusting half an analysis (whose data.win would also differ from the other players'
+    builds). Otherwise (the CLI) such a file gives what could be read."""
     parents = {}
     try:
         with open(path, encoding="utf-8") as f:
@@ -1364,6 +1368,4 @@ def read_parents(path, strict=False):
     except (OSError, UnicodeDecodeError):
         if strict:
             raise
-    if strict and not parents:
-        raise ValueError("%s holds no object parents" % os.path.basename(path))
     return parents

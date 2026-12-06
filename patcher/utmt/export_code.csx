@@ -28,7 +28,8 @@ await Task.Run(() => Parallel.ForEach(todo, code =>
 }));
 // object -> parent, for the own camera's analysis of inherited Draw events (patcher/camera_scan.py). If it can't be
 // written, PARENTS_FAIL says why and the patcher stops: a data.win built without it would differ from the other
-// players' builds. Written to a temporary name first, so a half-written file is never taken for the whole one.
+// players' builds. Written to a temporary name first, so a half-written file is never taken for the whole one, and
+// an empty file means that no object has a parent.
 string parentsPath = Path.Combine(outDir, "_object_parents.tsv");
 string parentsTmp = parentsPath + ".tmp";
 try

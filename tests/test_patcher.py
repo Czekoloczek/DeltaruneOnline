@@ -525,15 +525,18 @@ class CameraRules(unittest.TestCase):
 
     def test_the_cli_needs_the_object_parents_like_the_patcher(self):
         files = {"gml_Object_obj_v_Draw_0": "global.spot = camerax();"}
-        for parents in (None, "", "obj_v obj_base\n"):
+        for parents in (None, "obj_v obj_base\n"):
             r = self.run_cli(files, parents, check=False)
             self.assertNotEqual(r.returncode, 0, repr(parents))
-            self.assertNotRegex(r.stdout, r"fix\s+store", "the patcher would fix nothing: the own camera stays off")
+            self.assertNotRegex(r.stdout, r"fix\s+store", "the patcher stops the build: nothing is fixed")
             self.assertIn("object parents", r.stderr)
         out = self.run_cli(files, None, "--partial").stdout
         self.assertRegex(out, r"fix\s+store\s+1\b")
         self.assertIn("PARTIAL ANALYSIS", out)
         self.assertIn("not the patcher's decision", out)
+        out = self.run_cli(files, "").stdout     # written whole: no object has a parent
+        self.assertRegex(out, r"fix\s+store\s+1\b")
+        self.assertNotIn("PARTIAL", out)
 
     def test_the_cli_counts_an_unsafe_hit_on_a_fixed_line(self):
         out = self.run_cli({"gml_Object_obj_v_Draw_0": "global.spot = (camerax() > 100) ? random(10) : 0;"}).stdout
@@ -684,6 +687,24 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_dr_Draw_0=code))
             self.assertEqual(dict(unsafe), {}, code)
 
+    def test_a_script_called_in_a_with_expression_runs_for_the_instance_that_runs_the_with(self):
+        picks = {
+            "gml_GlobalScript_scr_pick": "function scr_pick()\n{\n    event_user(0);\n    return obj_target;\n}",
+            "gml_GlobalScript_scr_pick_last": "function scr_pick_last()\n{\n    instance_destroy();\n    return obj_target;\n}",
+        }
+        top = "with (%s)\n{\n    image_index = 0;\n}\ndraw_self();"
+        nested = "with (obj_target)\n{\n    with (%s)\n    {\n        image_index = 0;\n    }\n}\ndraw_self();"
+        own = {"gml_Object_obj_dr_Other_10": "x = camerax();",
+               "gml_Object_obj_dr_Destroy_0": "instance_create(camerax(), 0, obj_respawn);"}
+        target = {"gml_Object_obj_target_Other_10": "x = camerax();",
+                  "gml_Object_obj_target_Destroy_0": "instance_create(camerax(), 0, obj_respawn);"}
+        for pick in ("scr_pick()", "scr_pick_last()"):
+            for events, code in ((own, top % pick), (target, nested % pick)):
+                _, _, unsafe = self.rules(dict(picks, gml_Object_obj_dr_Draw_0=code, **events))
+                self.assertIn("obj_dr", unsafe, code)
+            _, _, unsafe = self.rules(dict(picks, gml_Object_obj_dr_Draw_0=top % pick, **target))
+            self.assertEqual(dict(unsafe), {}, "%s runs for obj_dr, not for what it picks" % pick)
+
     def test_a_parameter_the_script_sets_itself_is_not_only_the_caller_s(self):
         def rules(setting):
             return self.rules({
@@ -715,8 +736,9 @@ class CameraRules(unittest.TestCase):
         self.assertIsNone(cs.match_assign("a == b"))
         self.assertIsNone(cs.match_assign("scr_go(1);"))
 
-    def run_patch(self, analysis_fails=False, parents=True):
-        """patch() on made-up entries, with UndertaleModTool replaced: the module it writes for import."""
+    def run_patch(self, analysis_fails=False, parents="obj_hud\tobj_ui\n"):
+        """patch() on made-up entries, with UndertaleModTool replaced: the module it writes for import, and what it
+        printed. parents: what the export writes to _object_parents.tsv (None: no file)."""
         def fake_utmt(utmt, data, scripts, out=None, env_extra=None):
             if isinstance(scripts, str) and scripts.endswith("export_code.csx"):
                 code = env_extra["UTMT_OUT"]
@@ -724,9 +746,9 @@ class CameraRules(unittest.TestCase):
                                    "gml_Object_obj_hud_Draw_0": "x = camerax() + 20;"}.items():
                     with open(os.path.join(code, name + ".gml"), "w", encoding="utf-8") as f:
                         f.write(text + "\n")
-                if parents:
+                if parents is not None:
                     with open(os.path.join(code, "_object_parents.tsv"), "w", encoding="utf-8") as f:
-                        f.write("obj_hud\tobj_ui\n")
+                        f.write(parents)
                 return "EXPORT_OK 3 entries, failed 0\n"
             return "EXT_OK\nIMPORT_OK\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -753,9 +775,17 @@ class CameraRules(unittest.TestCase):
 
     def test_a_missing_inheritance_file_stops_the_build(self):
         with self.assertRaises(SystemExit) as stop:
-            self.run_patch(parents=False)
+            self.run_patch(parents=None)
         self.assertIn("_object_parents.tsv", str(stop.exception))
         self.assertIn("other players", str(stop.exception))
+
+    def test_a_game_where_no_object_has_a_parent_builds(self):
+        module, printed = self.run_patch(parents="")
+        self.assertIn('var _names = ["obj_hud"];', module)
+        self.assertIn("1 objects keep the own camera off", printed)
+        self.assertIn("UndertaleModTool found no object with a parent", printed)
+        _, printed = self.run_patch()
+        self.assertNotIn("no object with a parent", printed)
 
     def test_the_patcher_appends_the_generated_list(self):
         module, printed = self.run_patch()

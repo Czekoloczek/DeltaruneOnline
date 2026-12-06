@@ -550,7 +550,8 @@ even its own player. There are three answers, and each can be turned on or off:
   destroys, the Create events of instances it creates (and their parents'), a parent's event run through
   `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
   runs for the instance it is called for, so one called inside `with (obj_x)` runs its user events and
-  `instance_destroy()` for `obj_x`. What runs for the instances of an object runs for its children's too, each in
+  `instance_destroy()` for `obj_x`, and one called in the parentheses, as in `with (scr_pick())`, for the
+  instance that runs the `with`. What runs for the instances of an object runs for its children's too, each in
   its own version of the event. The object an instance is created from is read from its argument
   (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through
   scripts that pass their own parameter on (the game's `instance_create` is one), which are resolved where they
@@ -591,7 +592,8 @@ even its own player. There are three answers, and each can be turned on or off:
     own camera never moves; that depends only on the decompiled code, so every build of the same files falls back
     alike. If the object parents that `export_code.csx` writes for it can't be written or read, the build stops:
     a `data.win` built without them would differ from the other players' builds of the same files, and the
-    handshake refuses a different `data.win`.
+    handshake refuses a different `data.win`. An empty file is not an error: `export_code.csx` writes it whole or
+    not at all, so it means that no object has a parent, and the build output says so.
 
   For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127
   objects that keep the own camera off. An object whose drawing code creates one of those is listed too, since the
