@@ -429,8 +429,13 @@ def export_check(out):
         sys.stderr.write("".join(l + "\n" for l in out.splitlines() if l.startswith("DECOMPILE_FAIL")))
         raise SystemExit(f"{m.group(2)} of {m.group(1)} code entries could not be decompiled: "
                          "a patched game would read its own keyboard there and go out of sync")
-    # the object parents only serve the own camera's analysis: without them it stays off, and the build goes on
-    sys.stderr.write("".join("warning: " + l + "\n" for l in out.splitlines() if l.startswith("PARENTS_FAIL")))
+    # the object parents decide what the own camera's analysis puts into data.win: a build without them would differ
+    # from the other players' builds of the same files, and the handshake refuses a different data.win
+    fails = [l[len("PARENTS_FAIL"):].strip() for l in out.splitlines() if l.startswith("PARENTS_FAIL")]
+    if fails:
+        raise SystemExit("UndertaleModTool could not write the object parents (%s): a data.win built without them "
+                         "would differ from the other players' builds of the same files, and the handshake would "
+                         "refuse it. Fix that and build again." % "; ".join(fails))
     return int(m.group(1))
 
 
@@ -542,10 +547,18 @@ def patch(a, work):
     # the own camera off while its object exists (patcher/camera_scan.py)
     try:
         # strict: without the inheritance (export_code.csx writes it) the analysis would miss what parents and
-        # children read, so a missing or unreadable file counts as a failed analysis
-        cam_gml, cam_note, _ = camera_scan.camera_rules(
-            texts, camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv"), strict=True))
-    except Exception as e:  # the analysis must never break a build: without it the own camera simply stays off
+        # children read, and a build that leaves it out would differ from the other players' builds of the same
+        # files (the handshake refuses that), so a missing or unreadable file stops the build
+        parents = camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv"), strict=True)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise SystemExit("own camera: %s: %s. A data.win built without the object parents would differ from the "
+                         "other players' builds of the same files, and the handshake would refuse it, so the "
+                         "build stops." % (type(e).__name__, e))
+    try:
+        cam_gml, cam_note, _ = camera_scan.camera_rules(texts, parents)
+    except MemoryError:
+        raise   # this machine's limit, not the code's: another machine would build a different data.win
+    except Exception as e:  # depends only on the decompiled code, so every build of the same files falls back alike
         cam_gml = camera_scan.UNSAFE_ALWAYS
         cam_note = "analysis failed (%s: %s), so camera=own keeps the shared view everywhere" % (type(e).__name__, e)
     heart_gml, heart_note = heart_hooks(texts)

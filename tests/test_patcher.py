@@ -583,6 +583,16 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules(dict(body, **extra))
             self.assertEqual(dict(unsafe), {}, how)
 
+    def test_menu_values_set_in_a_chain_are_followed_to_the_end(self):
+        # each pass of the analysis can open only the next link: interact 1 makes the code under "== 1" run, which
+        # sets 2, and so on; 25 links take more passes than the old limit of 20
+        steps = "".join("if (global.interact == %d)\n{\n    global.interact = %d;\n}\n" % (k, k + 1) for k in range(1, 25))
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_chain_Draw_0": "global.interact = 1;\n" + steps,
+            "gml_Object_obj_end_Draw_0": "if (global.interact == 25)\n{\n    instance_create(camerax(), 0, obj_box);\n}",
+        })
+        self.assertIn("obj_end", unsafe)
+
     def test_a_helper_that_returns_a_new_instance_changes_state(self):
         _, _, unsafe = self.rules({
             "gml_GlobalScript_scr_spawn_at": "function scr_spawn_at(arg0)\n{\n    return instance_create_layer(arg0, 0, \"Actors\", obj_spawn);\n}",
@@ -657,11 +667,43 @@ class CameraRules(unittest.TestCase):
         _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_gb_Draw_0="scr_bullet(4, obj_fxb);"))
         self.assertEqual(dict(unsafe), {}, "the other object's Create event is not this call's")
 
-    def test_a_parents_file_that_could_not_be_written_does_not_stop_the_build(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertEqual(dp.export_check("PARENTS_FAIL disk full\nEXPORT_OK 3 entries, failed 0\n"), 3)
-        self.assertIn("warning: PARENTS_FAIL disk full", err.getvalue())
+    def test_a_script_called_inside_a_with_block_runs_for_its_instances(self):
+        scripts = {
+            "gml_GlobalScript_scr_dispatch": "function scr_dispatch()\n{\n    event_user(0);\n}",
+            "gml_GlobalScript_scr_relay": "function scr_relay()\n{\n    with (self)\n    {\n        scr_dispatch();\n    }\n}",
+            "gml_GlobalScript_scr_kill": "function scr_kill()\n{\n    instance_destroy();\n}",
+            "gml_Object_obj_target_Other_10": "x = camerax();",
+            "gml_Object_obj_target_Destroy_0": "instance_create(camerax(), 0, obj_respawn);",
+        }
+        for call in ("scr_dispatch();", "scr_relay();", "scr_kill();"):
+            for recv in ("obj_target", "victim"):
+                code = "with (%s)\n{\n    %s\n}\ndraw_self();" % (recv, call)
+                _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_dr_Draw_0=code))
+                self.assertIn("obj_dr", unsafe, code)
+        for code in ("scr_dispatch();\nwith (obj_target)\n{\n    image_index = 0;\n}\ndraw_self();", "scr_kill();"):
+            _, _, unsafe = self.rules(dict(scripts, gml_Object_obj_dr_Draw_0=code))
+            self.assertEqual(dict(unsafe), {}, code)
+
+    def test_a_parameter_the_script_sets_itself_is_not_only_the_caller_s(self):
+        def rules(setting):
+            return self.rules({
+                "gml_GlobalScript_scr_spawn": "function scr_spawn(arg0)\n{\n%s    instance_create_depth(0, 0, 0, arg0);\n}"
+                                              % setting,
+                "gml_Object_obj_bad_Create_0": "x = camerax();",
+                "gml_Object_obj_safe_Create_0": "image_index = 1;",
+                "gml_Object_obj_sd_Draw_0": "scr_spawn(obj_safe);",
+            })[2]
+        for setting in ("    arg0 = obj_bad;\n", "    var arg0 = obj_bad;\n", "    if (ready)\n        arg0 = obj_bad;\n",
+                        "    arg0 = choose(obj_safe, obj_safe2);\n", "    arg0 += 1;\n", "    arg0++;\n"):
+            self.assertIn("obj_sd", rules(setting), setting)
+        self.assertEqual(dict(rules("")), {}, "a parameter passed on unchanged is the caller's")
+        self.assertEqual(dict(rules("    if (arg0 == obj_bad)\n        exit;\n")), {}, "a comparison sets nothing")
+
+    def test_a_parents_file_that_could_not_be_written_stops_the_build(self):
+        with self.assertRaises(SystemExit) as stop:
+            dp.export_check("PARENTS_FAIL disk full\nEXPORT_OK 3 entries, failed 0\n")
+        self.assertIn("disk full", str(stop.exception))
+        self.assertIn("other players", str(stop.exception))
 
     def test_assignments_are_read_without_backtracking(self):
         cs = dp.camera_scan
@@ -709,10 +751,11 @@ class CameraRules(unittest.TestCase):
         self.assertEqual(module.count("function dro_cam_unsafe()"), 1)
         self.assertIn("analysis failed (RuntimeError: made-up failure)", printed)
 
-    def test_a_missing_inheritance_file_keeps_the_own_camera_off(self):
-        module, printed = self.run_patch(parents=False)
-        self.assertIn(dp.camera_scan.UNSAFE_ALWAYS.strip(), module)
-        self.assertIn("analysis failed", printed)
+    def test_a_missing_inheritance_file_stops_the_build(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.run_patch(parents=False)
+        self.assertIn("_object_parents.tsv", str(stop.exception))
+        self.assertIn("other players", str(stop.exception))
 
     def test_the_patcher_appends_the_generated_list(self):
         module, printed = self.run_patch()
@@ -752,6 +795,19 @@ class CameraHooks(unittest.TestCase):
         self.assertTrue(t[dp.HOOK_PREDRAW].endswith("shadow_draw();\n"))
         self.assertTrue(t[dp.HOOK_POSTDRAW].startswith("dronline_cam_end();\n"))
         self.assertTrue(t[dp.HOOK_POSTDRAW].endswith("draw_x();\n"))
+
+    def test_an_open_menu_keeps_the_shared_view(self):
+        # the analysis lets drawing code under a menu check (camera_scan.MENU_TERM: global.menuno above 0) stay as it
+        # is, so the own view must stay off then, whatever global.interact says
+        with open(dp.MODULE, encoding="utf-8") as f:
+            module = f.read()
+        begin = module[module.index("function dronline_cam_begin("):]
+        begin = begin[:begin.index("\nfunction ")]
+        guard = re.search(r"global\.menuno\s*>\s*0", begin)
+        self.assertIsNotNone(guard)
+        self.assertLess(guard.start(), begin.index("camera_set_view_pos"))
+
+
 # Made-up scripts in the shape the decompiler prints (a // comment after the arguments), not the game's code.
 def script(name, args="", body="    global.hp[1] -= 1;\n"):
     return "function %s(%s) //gml_Script_%s\n{\n%s}\n" % (name, args, name, body)

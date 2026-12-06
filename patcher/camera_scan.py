@@ -23,14 +23,16 @@ children, so the logic of the parent, its ancestors and its descendants can read
 drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is
 what Pre-Draw checks: the user events it runs (also through with (obj_x)), the Destroy and Clean Up events of the
 instances it destroys, the Create events of the instances it creates (and their parents'), a parent's event through
-event_inherited(), and so on from each of those. What runs for the instances of an object runs for its children's
-too, each in its own version of the event. The object of a new instance is read from its argument (create_targets),
-also through scripts that pass their own parameter on, which are resolved where they are called. An instance the
-analysis can't name (a variable, other) could be any object, so its events can't be looked up: that puts the object
-on the list. A name read as receiver.name counts only where the receiver can be the object (its family, other, a
-variable or an array element). A script that returns a value computed from such a variable carries it to its caller
-(scripts run in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that
-does. A script that returns what a state-changing call gives (return instance_create(...)) changes state.
+event_inherited(), and so on from each of those. A script runs for the instance it is called for, so one called
+inside with (obj_x) runs these for obj_x. What runs for the instances of an object runs for its children's too, each
+in its own version of the event. The object of a new instance is read from its argument (create_targets), also
+through scripts that pass their own parameter on, which are resolved where they are called (unless the script sets
+that parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events
+can't be looked up: that puts the object on the list. A name read as receiver.name counts only where the receiver
+can be the object (its family, other, a variable or an array element). A script that returns a value computed from
+such a variable carries it to its caller (scripts run in the caller's scope); a method (a function kept in a
+variable) that mentions it counts as one that does. A script that returns what a state-changing call gives
+(return instance_create(...)) changes state.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -782,7 +784,8 @@ def analyze(texts, parents=None):
                 escapes[obj] = True
     LAST_PARENTS.clear()
     LAST_PARENTS.update(parents)
-    reach_cache = {}
+    reach_cache, runs_cache, made_in = {}, {}, {}
+    script_lines = {f: [strip_strings(l) for l in lines] for f, (_, _, lines) in funcs.items()}
 
     def reach_parts(entry):
         """The code that runs with this entry: its lines outside menu-only regions (the own camera is off while they
@@ -796,7 +799,15 @@ def analyze(texts, parents=None):
 
     def reach_of(entry):
         live, fs = reach_parts(entry)
-        return "\n".join([live] + ["\n".join(strip_strings(l) for l in funcs[f][2]) for f in fs])
+        return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
+
+    def runs_of(entry):
+        """(user events, destroyed instances) of the entry's code (reach_parts), with each script it calls read for
+        the instance it is called for (receivers()), not as the entry's own code."""
+        if entry not in runs_cache:
+            live, _ = reach_parts(entry)
+            runs_cache[entry] = (user_events(live, script_lines), destroyed_objects(live, script_lines))
+        return runs_cache[entry]
 
     def made_by(entry):
         """The objects whose instances the entry's code makes (create_targets), "?" for one it can't name: an object
@@ -804,7 +815,10 @@ def analyze(texts, parents=None):
         live, fs = reach_parts(entry)
         out = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
         for f in fs:
-            out |= {r for r in create_targets("\n".join(funcs[f][2]), funcs[f][1], wrappers) if not isinstance(r, int)}
+            if f not in made_in:
+                made_in[f] = {r for r in create_targets("\n".join(funcs[f][2]), funcs[f][1], wrappers)
+                              if not isinstance(r, int)}
+            out |= made_in[f]
         return out
 
     def chain_of(o):
@@ -836,6 +850,7 @@ def analyze(texts, parents=None):
         events, unknown = [], defaultdict(list)
         LAST_CREATES.clear()
         reach_cache.clear()
+        runs_cache.clear()
         for entry in sorted(texts):
             m = OBJ_EVENT.match(entry)
             if not m or m.group("ev") not in DRAW_EVENTS:
@@ -861,14 +876,14 @@ def analyze(texts, parents=None):
                     todo.append((e, owner))
             while todo:
                 cur, owner = todo.pop(0)
-                reach = reach_of(cur)
-                for target, k in sorted(user_events(reach), key=str):
+                run, destroyed = runs_of(cur)
+                for target, k in sorted(run, key=str):
                     if target == "?":
                         unknown[obj].append(("call event_user", "event_user(%s) of an instance (%s)" % (k, cur)))
                         continue
                     for o in below(target or owner):
                         add(event_entry(o, "Other_%d" % (10 + int(k))), "run from", target or owner)
-                for target in sorted(destroyed_objects(reach), key=str):
+                for target in sorted(destroyed, key=str):
                     if target == "?":
                         unknown[obj].append(("destroy", "instance_destroy of an instance (%s)" % cur))
                         continue
@@ -884,7 +899,7 @@ def analyze(texts, parents=None):
                         add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
                             "created from", made)
                 mc = OBJ_EVENT.match(cur)
-                if cur != entry and mc and INHERITED.search(reach):
+                if cur != entry and mc and INHERITED.search(reach_of(cur)):
                     parent = parents.get(mc.group("obj"))
                     if parent:
                         add(event_entry(parent, mc.group("ev")), "inherited, run from", owner)
@@ -894,8 +909,10 @@ def analyze(texts, parents=None):
     # Code that runs while the game draws can set the values that the menu conditions check (DRAW_SETS), and then a
     # condition on such a value is no guarantee: its lines run, which can reach more code, which can set more. Start
     # from nothing and repeat until nothing is added. Lines under a condition that still holds only while the own
-    # camera is off don't count: they run only while it is off.
-    for _ in range(20):
+    # camera is off don't count: they run only while it is off. No limit on the passes: each one that is not the last
+    # adds something, and there is only so much to add (the constants the code gives global.interact, "any value",
+    # and two flags), so this always ends, and it ends only where the analysis is complete.
+    while True:
         events, unknown_targets = traverse()
         grew = False
         for e in sorted({e for _, e, _, _ in events}):
@@ -1064,25 +1081,40 @@ def method_bodies(texts):
     return out
 
 
-def user_events(text):
-    """(object or None, n) for every event_user(n): None for the drawing object itself, the object name inside
-    with (obj_X), and "?" inside a with-block over anything else."""
-    out, withs = set(), []
-    for line in text.split("\n"):
-        s = line.strip()
-        if not s:
-            continue
-        ind = len(line) - len(line.lstrip(" "))
-        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
-            withs.pop()
-        m = re.match(r"^with\s*\((.*)\)\s*$", s)
-        if m:
-            t = instance_target(m.group(1))
-            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
-            continue
-        for k in re.findall(r"\bevent_user\s*\(\s*(\d+)\s*\)", s):
-            out.add((withs[-1][1] if withs else None, k))
+def receivers(text, scripts=None):
+    """(receiver, line) for the lines of this code and of the scripts it calls (scripts: name -> lines), where the
+    receiver is the instance the line runs for: None for the code's own instance, the object inside with (obj_x),
+    and "?" inside a with-block over an instance the code can't name. A script runs for the instance it is called
+    for, so a call inside with (obj_x) reads the script for obj_x; each script is read once per receiver."""
+    out, todo, seen = [], [(text.split("\n"), None)], set()
+    while todo:
+        lines, recv = todo.pop()
+        withs = []
+        for line in lines:
+            s = line.strip()
+            if not s:
+                continue
+            ind = len(line) - len(line.lstrip(" "))
+            while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
+                withs.pop()
+            cur = withs[-1][1] if withs else recv
+            m = re.match(r"^with\s*\((.*)\)\s*$", s)
+            if m:
+                t = instance_target(m.group(1))
+                withs.append((ind, cur if t is None else t))    # self inside a with-block
+                continue
+            out.append((cur, s))
+            for name in CALL.findall(s):
+                if scripts and name in scripts and (name, cur) not in seen:
+                    seen.add((name, cur))
+                    todo.append((scripts[name], cur))
     return out
+
+
+def user_events(text, scripts=None):
+    """(object or None, n) for every event_user(n) that this code and the scripts it calls run (receivers()): None
+    for the code's own instance, the object inside with (obj_X), and "?" inside a with-block over anything else."""
+    return {(recv, k) for recv, s in receivers(text, scripts) for k in re.findall(r"\bevent_user\s*\(\s*(\d+)\s*\)", s)}
 
 
 def instance_target(expr):
@@ -1094,27 +1126,16 @@ def instance_target(expr):
     return None if e in ("self", "id", "") else "?"
 
 
-def destroyed_objects(text):
-    """The objects whose instances this code destroys: None for itself (instance_destroy(), also of self or id,
-    outside a with-block), the object named in with (obj_x) or instance_destroy(obj_x), and "?" for an instance
-    the code can't name, whose Destroy event can't be looked up."""
-    out, withs = set(), []
-    for line in text.split("\n"):
-        s = line.strip()
-        if not s:
-            continue
-        ind = len(line) - len(line.lstrip(" "))
-        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
-            withs.pop()
-        m = re.match(r"^with\s*\((.*)\)\s*$", s)
-        if m:
-            t = instance_target(m.group(1))
-            withs.append((ind, withs[-1][1] if t is None and withs else t))    # self inside a with-block
-            continue
+def destroyed_objects(text, scripts=None):
+    """The objects whose instances this code and the scripts it calls destroy (receivers()): None for the code's own
+    instance (instance_destroy(), also of self or id, outside a with-block), the object named in with (obj_x) or
+    instance_destroy(obj_x), and "?" for an instance the code can't name, whose Destroy event can't be looked up."""
+    out = set()
+    for recv, s in receivers(text, scripts):
         for name, args in call_args(s):
             if name == "instance_destroy":
                 tgt = instance_target(split_top(args)[0])
-                out.add(withs[-1][1] if withs and tgt is None else tgt)
+                out.add(recv if tgt is None else tgt)
     return out
 
 
@@ -1127,7 +1148,8 @@ def create_targets(text, params=(), wrappers=None):
     """What the instance_create*() and instance_change() calls in this code make, and the calls to scripts that make
     an instance of an object passed to them (wrappers: script -> those argument positions, see analyze()): object
     names, "?" for an object the code can't name, and for an object that one of `params` names, its position (the
-    caller decides it)."""
+    caller decides it). A parameter that the code sets itself is not only the caller's: the objects it is set to
+    count too, and "?" where it is set to anything else."""
     wrappers = wrappers or {}
     pindex = {}
     for i, p in enumerate(params):
@@ -1135,8 +1157,22 @@ def create_targets(text, params=(), wrappers=None):
     for i in range(16):
         pindex.setdefault("argument%d" % i, i)
         pindex.setdefault("argument[%d]" % i, i)
+    text = strip_strings(text)
+    sets = defaultdict(set)     # parameter position -> what the code sets it to
+    for line in text.split("\n"):
+        s = line.strip()
+        a = match_assign(s) if "=" in s else None
+        lhs = re.sub(r"\s+", "", a.group("lhs")) if a else None
+        if lhs in pindex:
+            v = re.sub(r"\s+", "", unwrap(a.group("rhs")))
+            sets[pindex[lhs]].add(v if a.group("op") == "=" and re.fullmatch(r"obj_\w+", v) else "?")
+        if "++" in s or "--" in s:
+            for x, y in re.findall(r"(?:\+\+|--)([A-Za-z_]\w*(?:\[\d+\])?)|([A-Za-z_]\w*(?:\[\d+\])?)(?:\+\+|--)",
+                                   re.sub(r"\s+", "", s)):
+                if (x or y) in pindex:
+                    sets[pindex[x or y]].add("?")
     out = set()
-    for name, args in call_args(strip_strings(text)):
+    for name, args in call_args(text):
         positions = set(wrappers.get(name, ()))
         if name in CREATE_ARG:
             positions.add(CREATE_ARG[name])
@@ -1150,7 +1186,8 @@ def create_targets(text, params=(), wrappers=None):
             if re.fullmatch(r"obj_\w+", a):
                 out.add(a)
             elif a in pindex:
-                out.add(pindex[a])
+                i = pindex[a]
+                out |= sets[i] if "?" in sets[i] else sets[i] | {i}
             else:
                 out.add("?")
     return out
@@ -1312,9 +1349,9 @@ def load_folder(folder):
 
 def read_parents(path, strict=False):
     """object -> parent, from the _object_parents.tsv that patcher/utmt/export_code.csx writes. strict (the patcher):
-    a missing, unreadable or empty file, or a line that is not object<TAB>parent, raises, so that a build without
-    the inheritance keeps the own camera off instead of trusting half an analysis. Otherwise (the CLI) such a file
-    gives what could be read."""
+    a missing, unreadable or empty file, or a line that is not object<TAB>parent, raises, and the patcher stops
+    instead of trusting half an analysis (whose data.win would also differ from the other players' builds).
+    Otherwise (the CLI) such a file gives what could be read."""
     parents = {}
     try:
         with open(path, encoding="utf-8") as f:

@@ -887,8 +887,11 @@ function dronline_cam_begin()
     global.dro_cam_depth = 0;
     if (!global.dro_net || global.dro_connecting || global.dro_camera != "own")
         return;
-    // the shared camera follows player 1 anyway, and with the leash on every character stays on the shared screen
-    if (global.dro_player == 1 || !dronline_walking() || global.dro_leash)
+    // the shared camera follows player 1 anyway, and with the leash on every character stays on the shared screen.
+    // An open menu (global.menuno above 0) keeps the shared view too, checked on its own: the patcher's analysis
+    // lets drawing code under such a check stay as it is (patcher/camera_scan.py, MENU_TERM)
+    if (global.dro_player == 1 || !dronline_walking() || global.dro_leash
+        || (variable_global_exists("menuno") && global.menuno > 0))
     {
         global.dro_cam_room = -1;
         return;

@@ -26,9 +26,9 @@ await Task.Run(() => Parallel.ForEach(todo, code =>
         Console.WriteLine("DECOMPILE_FAIL " + code.Name.Content + ": " + e.Message.Split('\n')[0]);
     }
 }));
-// object -> parent, for the own camera's analysis of inherited Draw events (patcher/camera_scan.py). Only that
-// analysis needs it: if it can't be written, the patcher finds no file and keeps the own camera off, and the build
-// goes on. Written to a temporary name first, so a half-written file is never taken for the whole one.
+// object -> parent, for the own camera's analysis of inherited Draw events (patcher/camera_scan.py). If it can't be
+// written, PARENTS_FAIL says why and the patcher stops: a data.win built without it would differ from the other
+// players' builds. Written to a temporary name first, so a half-written file is never taken for the whole one.
 string parentsPath = Path.Combine(outDir, "_object_parents.tsv");
 string parentsTmp = parentsPath + ".tmp";
 try

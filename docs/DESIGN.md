@@ -525,8 +525,9 @@ even its own player. There are three answers, and each can be turned on or off:
   as well. The game's own camera never glides into a clamper (it is inside at once when Kris walks into one), and
   neither does this one: a glide that would start outside the clamper (the shared view keeps to Kris's, which can
   be another one) starts at its edge, and on the way back the view goes straight to the shared one where the glide
-  would leave the clamper. With the leash on
-  it stays shared, since every character stays on the shared screen then. The own
+  would leave the clamper. With the leash on it stays shared, since every character stays on the shared screen
+  then, and so it does in a battle, a textbox or a cutscene (`global.fighting`, `global.interact`) and while a menu
+  is open (`global.menuno` above 0, checked on its own, since the analysis below relies on it). The own
   view exists only while the game draws: obj_time's Pre-Draw moves the view (`dronline_cam_begin`; the game itself
   moves the view in Pre-Draw for its sun shadows, and obj_time has no Pre-Draw in Chapter 5, so the importer
   creates one) and obj_time's Post-Draw puts the shared position back (`dronline_cam_end`, also called defensively
@@ -547,12 +548,15 @@ even its own player. There are three answers, and each can be turned on or off:
   the restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the
   user events it runs (also through `with (obj_x)` blocks), the Destroy and Clean Up events of instances it
   destroys, the Create events of instances it creates (and their parents'), a parent's event run through
-  `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). What runs
-  for the instances of an object runs for its children's too, each in its own version of the event. The object an
-  instance is created from is read from its argument (`instance_create_layer(x, y, layer, obj, struct)` creates
-  `obj`, whatever the struct names), also through scripts that pass their own parameter on (the game's
-  `instance_create` is one), which are resolved where they are called. What it finds there counts for the object
-  whose drawing code ran them, also when they are reached through the scripts that drawing code calls. A method (a
+  `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
+  runs for the instance it is called for, so one called inside `with (obj_x)` runs its user events and
+  `instance_destroy()` for `obj_x`. What runs for the instances of an object runs for its children's too, each in
+  its own version of the event. The object an instance is created from is read from its argument
+  (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through
+  scripts that pass their own parameter on (the game's `instance_create` is one), which are resolved where they
+  are called; where such a script sets that parameter itself, the objects it sets it to count too, and anything
+  else lists the object. What it finds there counts for the object whose drawing code ran them, also when they are
+  reached through the scripts that drawing code calls. A method (a
   function kept in a variable) that drawing code calls and whose body reads the camera is not followed: it lists
   the object, and so does a user event run on, or the destruction or creation of, an instance it can't name (a
   variable, `other`, an object number the decompiler left as a number), since its events can't be looked up. A
@@ -579,12 +583,15 @@ even its own player. There are three answers, and each can be turned on or off:
     to the rest by `&&`, does; `(global.menuno == 1) == false` or `a || global.menuno == 1` does not, and neither
     does a check on a value that drawing code itself sets (it runs after Pre-Draw turned the own view on, so a
     later Draw event in the same frame can see the value with the own view still on). That includes the events and
-    scripts drawing code runs, repeated until nothing more is found;
+    scripts drawing code runs, repeated until nothing more is found, however many rounds that takes;
   - everything else (positions, new instances, random numbers, camera moves, stores inside `with` blocks, values
     that went through local variables or scripts first, targets chosen by the camera, state changed under a camera
     condition) puts the object on a list, and while one of those objects exists the own camera stays on the shared
-    view (`dro_cam_unsafe()`, generated per build). If the analysis itself fails, or the object parents that
-    `export_code.csx` writes for it are missing, the build still works and the own camera never moves.
+    view (`dro_cam_unsafe()`, generated per build). If the analysis itself fails, the build still works and the
+    own camera never moves; that depends only on the decompiled code, so every build of the same files falls back
+    alike. If the object parents that `export_code.csx` writes for it can't be written or read, the build stops:
+    a `data.win` built without them would differ from the other players' builds of the same files, and the
+    handshake refuses a different `data.win`.
 
   For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127
   objects that keep the own camera off. An object whose drawing code creates one of those is listed too, since the
