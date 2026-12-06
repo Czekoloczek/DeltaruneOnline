@@ -25,35 +25,39 @@ what Pre-Draw checks: the user events it runs (also through with (obj_x); event_
 written out can run any of them), the events it runs through event_perform() (events_run: a drawing event run that
 way is that instance's own drawing code, which is read anyway, but a run of obj_time's Pre-Draw or Post-Draw, HOOKED,
 lists the object: the patcher's calls there would move the view in the middle of drawing), the Destroy and Clean Up
-events of the instances it destroys, the Create events of the instances it creates (and their parents'), a parent's
-event through event_inherited(), and so on from each of those. A script runs for the instance it is called for, so
-one called inside with (obj_x) runs these for obj_x, and one called in the parentheses, as in with (scr_pick()), for
-the instance that runs the with. What runs for the instances of an object runs for its children's too, each in its
-own version of the event. The object of a new instance is read from its argument (create_targets), also through
-scripts that pass their own parameter on, which are resolved where they are called (unless the script sets that
-parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events can't
-be looked up: that puts the object on the list, and so does an event that the analysis can't name. A name read as
-receiver.name counts only where the receiver can be the object (its family, other, a variable or an array element). A
-script that returns a value computed from such a variable carries it to its caller (scripts run in the caller's
-scope); a method (a function kept in a variable) that mentions it counts as one that does. A script that returns what
-a state-changing call gives (return instance_create(...)) changes state. script_execute(scr_x, ...) reads as
-scr_x(...), on the same lines (direct_calls), and a call whose arguments go on over several lines is read whole
-(statement).
+events of the instances it destroys (instance_change(obj, true) runs them too: destroyed_objects), the Create events
+of the instances it creates (and their parents'), also of a copy (instance_copy(true) copies the instance that runs
+it: copied_objects), a parent's event through event_inherited(), and so on from each of those. A script runs for the
+instance it is called for, so one called inside with (obj_x) runs these for obj_x, and one called in the parentheses,
+as in with (scr_pick()), for the instance that runs the with. What runs for the instances of an object runs for its
+children's too, each in its own version of the event. The object of a new instance is read from its argument
+(create_targets), also through scripts that pass their own parameter on, which are resolved where they are called
+(unless the script sets that parameter itself). An instance the analysis can't name (a variable, other) could be any
+object, so its events can't be looked up: that puts the object on the list, and so does an event that the analysis
+can't name. A name read as receiver.name counts only where the receiver can be the object (its family, other, a
+variable or an array element). A script that returns a value computed from such a variable carries it to its caller
+(scripts run in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that
+does. A script that returns what a state-changing call gives (return instance_create(...)) changes state.
+script_execute(scr_x, ...) reads as scr_x(...), on the same lines (direct_calls), and a call whose arguments go on
+over several lines is read whole, where it starts (statement, joined_statements: also the camera in its arguments).
+The default values of a function's parameters are the first lines of its body, where a call that leaves one out runs
+them (function_lines).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
 function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g
-= f, g = obj_x.f, g = method(inst, f), also through other such variables), called through its variable, also from the
-scripts and functions it calls, and so on. What it makes, destroys and runs counts as above, from the function in the
-variable that the call reads (calls_of: f(), with (obj_x) f() and obj_x.f() read that instance's, other.f() any, and
-self.f() and obj_x.f() read the variable also where a script has that name; a local variable is the code's own, also
-inside a with-block: local_functions; function_defs: the ones that code puts there), run for the instance it is bound
-to: a method for the one whose code made it, wherever it is called from, method(inst, f) for inst (a method or a
-script), any other script, and a function declared by name, for the caller. What a function's lines put into
-variables goes to the variables of the instance it runs for. A call through a variable changes state as the function
-in it does (spawn(camerax()) where spawn = scr_spawn_at: script_info, held). Where one reads or moves the camera,
-that lists the object; for that a method is found by name, whichever object defines it. A function passed to a script
-as an argument (a parameter: a bare arg0, arg1, ... holds what each call passes; self.arg0 is the instance's
-variable), or kept in an array or a struct, is not followed.
+= f, g = method(inst, f), also through other such variables; g = self.f and g = obj_x.f give that instance's variable
+f, also where a script has that name), called through its variable, also from the scripts and functions it calls, and
+so on. What it makes, destroys and runs counts as above, from the function in the variable that the call reads
+(calls_of: f(), with (obj_x) f() and obj_x.f() read that instance's, other.f() any, and self.f() and obj_x.f() read
+the variable also where a script has that name; a local variable is the code's own, also inside a with-block:
+local_functions; function_defs: the ones that code puts there), run for the instance it is bound to: a method for the
+one whose code made it, wherever it is called from, method(inst, f) for inst (a method or a script), any other
+script, and a function declared by name, for the caller. What a function's lines put into variables goes to the
+variables of the instance it runs for. A call through a variable changes state as the function in it does
+(spawn(camerax()) where spawn = scr_spawn_at: script_info, held; self.spawn(...) also where a script is called spawn:
+fields). Where one reads or moves the camera, that lists the object; for that a method is found by name, whichever
+object defines it. A function passed to a script as an argument (a parameter: a bare arg0, arg1, ... holds what each
+call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -72,7 +76,8 @@ camera_rules() then decides, per line and per object (decide(), which tools/scan
   * anything else (positions, new instances, random numbers, camera moves, values that went through local variables
     or scripts first, targets chosen by the camera, state changed under a camera condition) puts the object on a
     list: while one of these objects exists, the own camera stays on the shared view (dro_cam_unsafe(), generated
-    here).
+    here). That is checked in Pre-Draw, so an object whose drawing code creates a listed object, or activates one
+    (a deactivated instance doesn't count there), is listed too.
 
 It is deliberately on the cautious side: a hit may be harmless, but a missed one would desync.
 """
@@ -120,6 +125,8 @@ ACCESSOR = re.compile(r"\[\s*[?|#@$]")
 INCDEC = re.compile(r"^(?:\+\+|--)\s*(?P<a>[\w.\[\]]+)\s*;?$|^(?P<b>[\w.\[\]]+)\s*(?:\+\+|--)\s*;?$")
 CONTROL = re.compile(r"^(?:else\s+)?(?:if|while|for|switch|repeat|with|until)\s*\((?P<cond>.*)\)\s*;?$")
 CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+# a call, and whether it names an instance (a dot before the name: self.f(), obj_x.f(), a[0].f())
+QUALIFIED_CALL = re.compile(r"(\.\s*)?\b([A-Za-z_]\w*)\s*\(")
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 BARE_WORD = re.compile(r"(?<![.\w])[A-Za-z_]\w*\b(?!\s*\.)")
 # function name(...): a script at the top of a global script; a function of the instance in an object's event
@@ -156,8 +163,10 @@ MENU_GLOBALS = ("interact", "menuno", "fighting")
 GLOBAL_SETTER = re.compile(r"\bvariable_global_set\b"
                            r"|\b(?:variable_instance_set|variable_struct_set|struct_set)\s*\(\s*global\s*,")
 STRING = re.compile(r"@?\"([^\"\\]*)\"|'([^'\\]*)'")
-# what each object's drawing code creates, and the parents (filled by analyze(), used by decide())
+# what each object's drawing code creates and activates ("*": any object), and the parents (filled by analyze(), used
+# by decide())
 LAST_CREATES = {}
+LAST_ACTIVATES = {}
 LAST_PARENTS = {}
 SAFE_OPEN = "dro_cam_o(dro_cam_s() ? ("
 SAFE_CLOSE = ") : 0)"
@@ -182,6 +191,13 @@ def call_args(expr, upto=None):
             i += 1
         out.append((m.group(1), expr[start:i]))
     return out
+
+
+def call_keys(expr):
+    """(name, key) for every call in an expression, where key is what script_info() has its summary under: the name,
+    or "." + name for a call that names an instance (self.f(), obj_x.f()), which reads that instance's variable also
+    where a script has the name (a bare f() calls the script)."""
+    return [(m.group(2), "." + m.group(2) if m.group(1) else m.group(2)) for m in QUALIFIED_CALL.finditer(expr)]
 
 
 def split_top(text, sep=","):
@@ -466,9 +482,38 @@ def signature_end(lines, i):
     return k
 
 
+# a parameter with a default value: arg1 = 0
+DEFAULT = re.compile(r"\s*([A-Za-z_]\w*)\s*=(?!=)(.*)", re.S)
+
+
+def signature_defaults(lines, i):
+    """The default values in the parameter list of the function that starts on line i, its first line included, each
+    as name = value; on one line: a call that leaves the parameter out runs it, at the start of the function."""
+    sig = strip_strings("\n".join(lines[i:signature_end(lines, i) + 1]))
+    m = FUNC_OPEN.search(sig)
+    out = []
+    for part in split_top(sig[m.end():close_paren(sig, m.end() - 1)]) if m else ():
+        d = DEFAULT.match(part)
+        if d:
+            out.append("%s = %s;" % (d.group(1), " ".join(t.strip() for t in d.group(2).split("\n")).strip()))
+    return out
+
+
+def function_lines(lines, i, end):
+    """The lines of the function that starts on line i and ends on line `end`, as the analysis reads them: its body
+    after the parameter list, with the default values (signature_defaults()) as its first lines, where they run."""
+    body = lines[signature_end(lines, i) + 1:end + 1]
+    defaults = signature_defaults(lines, i)
+    if not defaults or not body:
+        return body
+    at = 1 if body[0].strip() == "{" else 0
+    ind = " " * (len(body[0]) - len(body[0].lstrip(" ")) + 4 * at)
+    return body[:at] + [ind + d for d in defaults] + body[at:]
+
+
 def split_functions(texts):
     """name -> (entry, parameters, body lines) for every top-level function of the global scripts. The body lines
-    include those of a parameter list that goes on over several lines (default values, evaluated in the call)."""
+    start with its default values (function_lines()), which a call that leaves a parameter out runs."""
     funcs = {}
     for entry, text in texts.items():
         if not entry.startswith("gml_GlobalScript_"):
@@ -487,19 +532,21 @@ def split_functions(texts):
             sig = strip_strings("\n".join(lines[i:k + 1]))
             params = [n.group(0) for n in (NAME.match(p.strip()) for p in
                                            split_top(sig[m.end():close_paren(sig, m.end() - 1)])) if n]
-            funcs[m.group(1)] = (entry, params, lines[i + 1:j])
+            funcs[m.group(1)] = (entry, params, function_lines(lines, i, j - 1))
             i = j + 1
     return funcs
 
 
 class Body:
-    """One event or function, scanned line by line.
+    """One event or function, scanned line by line; a statement that goes on over lines as one, on its first line
+    (joined_statements(): the arguments of a call are read whole, where the call starts).
     hits: (kind, line, target, text, via, direct); direct = the value comes straight from a camera read on that
     line (not through a local variable, a script's own stores or a camera condition), so wrapping the line's
     right-hand side in the shared camera is enough."""
 
     def __init__(self, lines, params, info, source=None, returning=()):
-        self.lines = [strip_strings(l.rstrip()) for l in lines]
+        # line number -> the lines joined into it
+        self.lines, self.spans = joined_statements([strip_strings(l.rstrip()) for l in lines])
         self.params = set(params)
         self.info = info
         # what taints: the camera (default), or with `source` the names of instance variables that hold a value
@@ -521,23 +568,24 @@ class Body:
             return True
         if self.var_mode:
             return any(n in self.returning for n in CALL.findall(expr))
-        return any(self.fn(n, "returns") for n in CALL.findall(expr))
+        return any(self.fn(k, "returns") for _, k in call_keys(expr))
 
     def effect_calls(self, expr):
-        """(kind, name) for every call on the line that changes state."""
+        """(kind, name, key) for every call on the line that changes state: key is what info has a script or a
+        function kept in a variable under (call_keys()), None for a built-in function."""
         out = []
         for kind, rx in BUILTIN_RX:
             for m in rx.finditer(expr):
-                out.append((kind, m.group(0).rstrip("( ")))
-        for name in CALL.findall(expr):
-            if self.fn(name, "effects"):
-                out.append(("call", name))
+                out.append((kind, m.group(0).rstrip("( "), None))
+        for name, key in call_keys(expr):
+            if self.fn(key, "effects"):
+                out.append(("call", name, key))
         return out
 
     def calls(self, n, s, expr, tainted, under):
-        for name in CALL.findall(expr):
+        for name, key in call_keys(expr):
             # only the direct callee is named: a chain through recursive scripts would grow without end
-            for kind, _, target, _, _, _ in (self.fn(name, "stores") or ()) if not self.var_mode else ():
+            for kind, _, target, _, _, _ in (self.fn(key, "stores") or ()) if not self.var_mode else ():
                 self.hits.append((kind, n, target, s, name, False))
         args = {}
         for name, text in call_args(expr):
@@ -545,8 +593,8 @@ class Body:
         # a camera value that decides inside the expression (?:, &&, ||) whether a call runs gates that call
         gated = bool(re.search(r"\?|&&|\|\||\band\b|\bor\b", expr)) and self.is_cam(expr, tainted)
         under = under or gated
-        for kind, name in self.effect_calls(expr):
-            if self.fn(name, "stores") and not self.var_mode:
+        for kind, name, key in self.effect_calls(expr):
+            if key and self.fn(key, "stores") and not self.var_mode:
                 continue
             # the camera has to reach this call's own arguments: draw_text(xx, y, f(z)) does not hand xx to f
             texts = args.get(name, [expr])
@@ -578,18 +626,19 @@ class Body:
                 withs.pop()
             in_menu = bool(menu)
             under = rest or any(t for _, t in ctl)
-            names = CALL.findall(s)
-            if CAM_READ.search(s) or any(self.fn(c, "reads") for c in names):
+            keys = call_keys(s)
+            if CAM_READ.search(s) or any(self.fn(k, "reads") for _, k in keys):
                 self.reads = True
-            if CAM_WRITE.search(s) or any(self.fn(c, "writes") for c in names):
+            if CAM_WRITE.search(s) or any(self.fn(k, "writes") for _, k in keys):
                 self.writes = True
-                via = next((c for c in names if self.fn(c, "writes")), "")
+                via = next((c for c, k in keys if self.fn(k, "writes")), "")
                 # following variables (var_escapes), a camera move counts where it uses one or runs under a
                 # condition on one: it moves the shared camera, which every machine reads
                 if not self.var_mode or under or self.is_cam(s, tainted):
                     self.hits.append(("write", n, "camera", s, via, False))
             if in_menu:
                 self.menu_lines.add(n)
+                self.menu_lines.update(self.spans.get(n, ()))
             m = CONTROL.match(s)
             if m:
                 cond = m.group("cond")
@@ -673,7 +722,7 @@ class Body:
                 if cam or tgt or under:
                     direct = (cam and not tgt and not under and not any(w in tainted for w in WORD.findall(rhs))
                               and not (op != "=" and self.is_cam(lhs, tainted))
-                              and s.endswith(";") and ";" not in s[:-1])
+                              and s.endswith(";") and ";" not in s[:-1] and n not in self.spans)
                     target = lhs if not withs or field or lhs.startswith("global.") else "other." + lhs
                     self.hits.append(("store" if cam or tgt else "branch", n, target, s, "", direct))
                 continue
@@ -696,14 +745,18 @@ class Body:
         return self
 
 
-def script_info(funcs, held=()):
+def script_info(funcs, held=(), fields=()):
     """Fixpoint over the scripts: which ones read or move the camera, return a value computed from it, change state,
     and what camera-derived state they store themselves (in the caller's scope). `held` names the variables whose call
-    runs a function that changes state (analyze()): a call of one changes state like a call of such a script."""
+    runs a function that changes state (analyze()): a call of one changes state like a call of such a script.
+    `fields` the same for a call that names an instance (self.f(), obj_x.f()), which reads the variable also where a
+    script has that name: under "." + name (call_keys())."""
     info = {name: {"reads": False, "writes": False, "effects": False, "returns": False, "stores": []}
             for name in funcs}
     for name in held:
         info.setdefault(name, {"reads": False, "writes": False, "effects": True, "returns": False, "stores": []})
+    for name in fields:
+        info["." + name] = {"reads": False, "writes": False, "effects": True, "returns": False, "stores": []}
     for _ in range(50):
         changed = False
         for name, (_, params, lines) in funcs.items():
@@ -856,7 +909,7 @@ def analyze(texts, parents=None):
     script_pairs = {name: call_pairs(strip_strings("\n".join(lines))) for name, (_, _, lines) in funcs.items()}
     method_pairs = {m: call_pairs(strip_strings("\n".join("\n".join(b) for b in bodies)))
                     for m, bodies in methods.items()}
-    refs = function_refs(texts, method_set | set(funcs))
+    refs = function_refs(texts, method_set, set(funcs))
     reached_cache = {}
 
     def reached(name, field=False):
@@ -879,30 +932,32 @@ def analyze(texts, parents=None):
                 if n in method_set:
                     out.add(("method", n))
                     todo.extend(method_pairs[n])
-                for t in refs.get(n, ()):
-                    if t in funcs:
-                        out.add(("ref", t))
-                        todo.extend(script_pairs[t])
-                    if t in method_set:
-                        out.add(("method", t))
-                        todo.extend(method_pairs[t])
+                for kind, t in refs.get(n, ()):
+                    out.add(("ref" if kind == "script" else "method", t))
+                    todo.extend(script_pairs[t] if kind == "script" else method_pairs[t])
             reached_cache[(name, field)] = out
         return reached_cache[(name, field)]
 
+    def changes(name, field, info, method_scans):
+        """A call of `name` runs a function that changes state (reached(); field: the call names an instance)."""
+        return any(any(s.effects or s.writes for s in method_scans[t]) if kind == "method" else info[t]["effects"]
+                   for kind, t in reached(name, field))
+
     # A call of a variable whose function changes state (a method, or a script given to it) changes state too, like a
     # call of such a script: spawn(camerax()) where spawn = scr_spawn_at. So does a script or a method that makes such
-    # a call: script_info() and the methods are read again until nothing is added (held).
-    holders = sorted((method_set | set(refs)) - set(funcs))
-    held = set()
+    # a call: script_info() and the methods are read again until nothing is added (held). A call that names an
+    # instance (self.spawn(...)) reads the variable also where a script has that name (fields).
+    holders = sorted(method_set | set(refs))
+    held, fields = set(), set()
     while True:
-        info = script_info(funcs, held)
+        info = script_info(funcs, held, fields)
         method_scans = {m: [Body(b, (), info).scan() for b in bodies] for m, bodies in methods.items()}
-        grown = {n for n in holders
-                 if any(any(s.effects or s.writes for s in method_scans[t]) if kind == "method" else info[t]["effects"]
-                        for kind, t in reached(n))}
-        if grown <= held:
+        grown = {n for n in holders if n not in funcs and changes(n, False, info, method_scans)}
+        grown_fields = {n for n in holders if changes(n, True, info, method_scans)}
+        if grown <= held and grown_fields <= fields:
             break
         held |= grown
+        fields |= grown_fields
 
     # For what a function kept in a variable makes, destroys and runs, whose variable it is matters too: by name alone,
     # every object's method of a common name (clean_up) would count for each object that calls its own.
@@ -913,13 +968,14 @@ def analyze(texts, parents=None):
         """(lines, runs_for) for the bodies that a call of `name`, a variable that holds a function, can run when the
         call reads that variable of an instance of obj (None: one the analysis can't name): the functions put into the
         variable of obj's family (family(): its ancestors' and descendants' too) or of any instance (function_defs:
-        owner None), also through other variables (name = g: g of the instance that function_defs gives); every
-        function of that name where obj is None. runs_for is the instance the body runs for, as function_defs binds
-        it: VAR, the instance whose variable the call reads; CALLER, the one that makes the call (a script given to a
-        variable runs like a call of it, unless method() binds it, and so does a function declared as function
-        name(...) in an instance's code); an object; or "?" where the analysis can't name
-        it. A function bound to the instance whose variable it is runs, where the analysis can't name that instance,
-        for one of the object whose code made it (the owner), where that is named."""
+        owner None), also through other variables (name = g: g of the instance that function_defs gives, and name =
+        self.g the variable g also where a script has that name); every function of that name where obj is None.
+        runs_for is the instance the body runs for, as function_defs binds it: VAR, the instance whose variable the
+        call reads; CALLER, the one that makes the call (a script given to a variable runs like a call of it, unless
+        method() binds it, and so does a function declared as function name(...) in an instance's code); an object;
+        or "?" where the analysis can't name it. A function bound to the instance whose variable it is runs, where the
+        analysis can't name that instance, for one of the object whose code made it (the owner), where that is
+        named."""
         key = (name, obj)
         if key not in functions_cache:
             # (variable, whose variable it is, what an outer method() binds it to), the instances as the call sees them
@@ -935,7 +991,7 @@ def analyze(texts, parents=None):
                 for owner, kind, value in fdefs.get(n, ()):
                     if fam is not None and owner is not None and owner not in fam:
                         continue    # another object's own variable
-                    if kind == "body" or value[0] in funcs:
+                    if kind == "body" or (value[0] in funcs and not value[3]):
                         # a method, or a script: that runs for its caller, unless method() binds it
                         if kind == "body":
                             body, b = value
@@ -949,7 +1005,7 @@ def analyze(texts, parents=None):
                             run = holder if o else (owner or "?")
                         out.append((body, run))
                     else:
-                        other, h, b = value
+                        other, h, b = value[:3]
                         todo.append((other, holder if h == VAR else h, bound or (holder if b == VAR else b)))
             functions_cache[key] = out
         return functions_cache[key]
@@ -1011,11 +1067,12 @@ def analyze(texts, parents=None):
         return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
 
     def runs_of(entry):
-        """(events run, destroyed instances, made objects) of the entry's code (reach_parts), with each script and each
-        function kept in a variable that it calls read for the instance it runs for (receivers(), functions()), not as
-        the entry's own code: events_run(), destroyed_objects(), and the objects whose instances it makes
-        (create_targets), "?" for one it can't name. An object that a script's parameter names is decided where the
-        script is called; one that a parameter of a function kept in a variable names can't be."""
+        """(events run, destroyed instances, made objects, copies, activated objects) of the entry's code
+        (reach_parts), with each script and each function kept in a variable that it calls read for the instance it
+        runs for (receivers(), functions()), not as the entry's own code: events_run(), destroyed_objects(), the
+        objects whose instances it makes (create_targets), "?" for one it can't name, copied_objects() and
+        activated_objects(). An object that a script's parameter names is decided where the script is called; one
+        that a parameter of a function kept in a variable names can't be."""
         if entry not in runs_cache:
             live, _ = reach_parts(entry)
             m = OBJ_EVENT.match(entry)
@@ -1030,7 +1087,8 @@ def analyze(texts, parents=None):
                     made |= made_in[x]
                 else:
                     made |= {"?" if isinstance(r, int) else r for r in create_targets("\n".join(x), (), wrappers)}
-            runs_cache[entry] = (events_run(pairs), destroyed_objects(pairs), made)
+            runs_cache[entry] = (events_run(pairs), destroyed_objects(pairs), made, copied_objects(pairs),
+                                 activated_objects(pairs))
         return runs_cache[entry]
 
     def chain_of(o):
@@ -1072,9 +1130,10 @@ def analyze(texts, parents=None):
         whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED or HOOK_RUN) what
         it does that the analysis can't follow, as (kind, what, where): instances and events it can't name, and runs
         of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera. Fills
-        LAST_CREATES."""
+        LAST_CREATES and LAST_ACTIVATES."""
         events, unknown = [], defaultdict(list)
         LAST_CREATES.clear()
+        LAST_ACTIVATES.clear()
         reach_cache.clear()
         runs_cache.clear()
         for entry in sorted(texts):
@@ -1087,8 +1146,9 @@ def analyze(texts, parents=None):
             events.append((entry, entry, obj, obj))
             # what this drawing code runs right away, inside it, and so on (also through the scripts and the functions
             # kept in variables that it calls): the events it runs (event_user(), event_perform(); also through
-            # with (obj_x)), the Destroy and Clean Up events of instances it destroys,
-            # the Create events of instances it creates (and their parents'), and a parent's event through
+            # with (obj_x)), the Destroy and Clean Up events of instances it destroys (also of one that changes with
+            # instance_change(obj, true)), the Create events of instances it creates (and their parents'), also of
+            # copies (instance_copy(true) copies the instance that runs it), and a parent's event through
             # event_inherited(). What runs for the instances of an object runs for its children's instances too.
             # What they find counts for this object, whose presence is checked in Pre-Draw. An instance the analysis
             # can't name (a variable, other) could be any object, so its events can't be looked up: that puts this
@@ -1096,7 +1156,7 @@ def analyze(texts, parents=None):
             # Post-Draw: the patcher's calls there would move the view to the own camera or back in the middle of
             # drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next step.
             src = entry[len("gml_Object_"):]
-            made_all = set()
+            made_all, activated_all = set(), set()
             todo, seen = [(entry, obj)], {(entry, obj)}
 
             def add(e, how, owner):
@@ -1106,7 +1166,8 @@ def analyze(texts, parents=None):
                     todo.append((e, owner))
             while todo:
                 cur, owner = todo.pop(0)
-                run, destroyed, made_here = runs_of(cur)
+                run, destroyed, made_here, copied, activated = runs_of(cur)
+                activated_all |= activated
                 for target, ev in sorted(run, key=str):
                     if target == "?" or ev == "?":
                         unknown[(obj, UNNAMED)].append(("store", "call event", "%s of %s (%s)" % (
@@ -1127,7 +1188,7 @@ def analyze(texts, parents=None):
                 for target in sorted(destroyed, key=str):
                     if target == "?":
                         unknown[(obj, UNNAMED)].append(("store", "destroy",
-                                                        "instance_destroy of an instance (%s)" % cur))
+                                                        "the Destroy event of an instance (%s)" % cur))
                         continue
                     for o in below(target or owner):
                         for ev in ("Destroy_0", "CleanUp_0"):
@@ -1140,12 +1201,23 @@ def analyze(texts, parents=None):
                     for c in chain_of(made):
                         add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
                             "created from", made)
+                for target, create in sorted(copied, key=str):
+                    if target == "?":
+                        unknown[(obj, UNNAMED)].append(("store", "create", "a copy of an instance (%s)" % cur))
+                        continue
+                    # a copy of an instance of target (or of owner): its object, or a child's
+                    for o in below(target or owner):
+                        made_all.add(o)
+                        for c in chain_of(o) if create else ():
+                            add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
+                                "copied from", o)
                 mc = OBJ_EVENT.match(cur)
                 if cur != entry and mc and INHERITED.search(reach_of(cur)):
                     parent = parents.get(mc.group("obj"))
                     if parent:
                         add(event_entry(parent, mc.group("ev")), "inherited, run from", owner)
             LAST_CREATES.setdefault(obj, set()).update(made_all)
+            LAST_ACTIVATES.setdefault(obj, set()).update(activated_all)
         return events, unknown
 
     # Code that runs while the game draws can set the values that the menu conditions check (DRAW_SETS), and then a
@@ -1322,12 +1394,14 @@ def direct_calls(text):
     return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(" + "\n" * m.group(0).count("\n"), text)
 
 
-def function_refs(texts, known):
-    """name -> the functions (of `known`: methods and scripts) that a variable of that name can hold: one given a
-    function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)), also through other such
-    variables (g = f). By name, like the methods themselves (method_bodies). A parameter (arg0, arg1, ...) holds what
-    the caller passes, which is not followed, and is not shared with other functions' parameters of that name; that is
-    the bare name only: self.arg0 and inst.arg0 are instance variables like any other."""
+def function_refs(texts, methods, scripts):
+    """name -> the functions that a variable of that name can hold, ("method", m) of `methods` and ("script", s) of
+    `scripts`: one given a function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)),
+    also through other such variables (g = f). By name, like the methods themselves (method_bodies). A value that
+    names an instance (self.shake, obj.shake) is that instance's variable, also where a script has the name; a bare
+    one can be the script. A parameter (arg0, arg1, ...) holds what the caller passes, which is not followed, and is
+    not shared with other functions' parameters of that name; that is the bare name only: self.arg0 and inst.arg0 are
+    instance variables like any other."""
     given = defaultdict(set)
     for text in texts.values():
         for line in text.split("\n"):
@@ -1344,32 +1418,42 @@ def function_refs(texts, known):
             name = lhs.split(".")[-1]
             if r and not ("." not in lhs and PARAM.fullmatch(name)) \
                     and not ("." not in value and PARAM.fullmatch(r.group(1))):
-                given[name].add(r.group(1))
+                given[name].add((r.group(1), "." in value))
     refs = {}
     grew = True
     while grew:
         grew = False
         for name, values in given.items():
-            new = (values & known).union(*(refs.get(v, ()) for v in values))
+            new = set()
+            for v, field in values:
+                if v in scripts and not field:
+                    new.add(("script", v))
+                if v in methods:
+                    new.add(("method", v))
+                new |= refs.get(v, set())
             if new - refs.get(name, set()):
                 refs[name] = refs.get(name, set()) | new
                 grew = True
     return refs
 
 
-def method_body(lines, i):
-    """The body of the function that starts on line i (name = function(...), function name(...), one given as an
-    argument): the lines of its parameter list that go on after line i (default values, signature_end()), then the
-    lines down to its closing brace, which the decompiler puts at the line's own depth (the opening one stands there
-    too)."""
+def function_end(lines, i):
+    """The last line of the function that starts on line i (name = function(...), function name(...), one given as an
+    argument): after its parameter list (signature_end()), the lines down to its closing brace, which the decompiler
+    puts at the line's own depth (the opening one stands there too)."""
     ind = len(lines[i]) - len(lines[i].lstrip(" "))
-    k = signature_end(lines, i)
-    body = lines[i + 1:k + 1]
-    for line in lines[k + 1:]:
+    end = signature_end(lines, i)
+    for line in lines[end + 1:]:
         if line.strip() and (len(line) - len(line.lstrip(" "))) <= ind and line.strip() != "{":
             break
-        body.append(line)
-    return body
+        end += 1
+    return end
+
+
+def method_body(lines, i):
+    """The lines of the function that starts on line i, as the analysis reads them: its body down to its last line
+    (function_end()), with its default values first (function_lines())."""
+    return function_lines(lines, i, function_end(lines, i))
 
 
 # function name(...) on a line of its own
@@ -1433,9 +1517,11 @@ def function_defs(texts, scripts):
         instance whose code makes it (obj_x.name = ..., other.name = ...): its object, "?" where the analysis can't
         name it; one made inside method(inst, function(...) {...}) is bound to what method() binds it to, and one
         declared as function name(...) in an instance's code (declared_function()) to CALLER: it runs for its caller;
-      ("ref", (other, holder, bound)) for a function given by another name (name = scr_x, name = g, name = obj_x.g,
-        name = method(inst, g)): a script, or the function in the variable `other` of holder (VAR, an object, "?"),
-        bound None where it keeps its own binding, otherwise what method() binds it to (VAR, an object, "?").
+      ("ref", (other, holder, bound, field)) for a function given by another name (name = scr_x, name = g, name =
+        obj_x.g, name = method(inst, g)): a script, or the function in the variable `other` of holder (VAR, an object,
+        "?"), bound None where it keeps its own binding, otherwise what method() binds it to (VAR, an object, "?");
+        field: the value names an instance (self.g, obj_x.g), so it is that instance's variable also where a script
+        has that name, and a bare g is the script.
     Kept only where the value can be a function (`scripts`, or a variable that holds one, also through other
     variables). The lines of a function made in the code (a method, or one given as an argument) run, wherever it is
     called from, for the instance it is bound to, so what they put into variables goes to that instance's: a method
@@ -1460,7 +1546,7 @@ def function_defs(texts, scripts):
             if named:
                 # function name(...): the variable of the line's instance, with a function that runs for its caller
                 body = method_body(lines, i)
-                skip = i + len(body)
+                skip = function_end(lines, i)
                 walk(entry, body, None)
                 found[named].append((here, "body", ([strip_strings(x) for x in body], CALLER)))
                 continue
@@ -1479,7 +1565,7 @@ def function_defs(texts, scripts):
             bound = body = None
             if d or FUNC_OPEN.search(plain):
                 body = method_body(lines, i)
-                skip = i + len(body)
+                skip = function_end(lines, i)
                 if d:
                     bound = made if d.group("bind") is None else method_binding(d.group("bind"), lhs, own, made)
                 else:   # given as an argument: bound to the line's instance, unless method() binds it
@@ -1505,20 +1591,24 @@ def function_defs(texts, scripts):
             if r and not (r.group(1) is None and PARAM.fullmatch(r.group(2))):
                 via = r.group(1)
                 holder = made if via in (None, "self") else (via if re.fullmatch(r"obj_\w+", via) else "?")
-                found[lhs[-1]].append((owner, "ref", (r.group(2), holder, bound)))
+                found[lhs[-1]].append((owner, "ref", (r.group(2), holder, bound, via is not None)))
     for entry, text in texts.items():
         m = OBJ_EVENT.match(entry)
         walk(entry, text.split("\n"), m.group("obj") if m else None)
+
+    def script(v):
+        # a script given by its bare name: a value that names an instance is that instance's variable
+        return v[0] in scripts and not v[3]
     # keep what can hold a function: a method, a script, or a variable given one of those (and so on)
     holds = {n for n, defs in found.items() if any(k == "body" for _, k, _ in defs)}
     grew = True
     while grew:
         grew = False
         for n, defs in found.items():
-            if n not in holds and any(k == "ref" and (v[0] in scripts or v[0] in holds) for _, k, v in defs):
+            if n not in holds and any(k == "ref" and (script(v) or v[0] in holds) for _, k, v in defs):
                 holds.add(n)
                 grew = True
-    return {n: [d for d in defs if d[1] == "body" or d[2][0] in scripts or d[2][0] in holds]
+    return {n: [d for d in defs if d[1] == "body" or script(d[2]) or d[2][0] in holds]
             for n, defs in found.items() if n in holds}
 
 
@@ -1584,7 +1674,7 @@ def function_scopes(lines):
     scope = [0] * len(lines)
     for k, line in enumerate(lines):
         if FUNC_OPEN.search(strip_strings(line)):
-            for j in range(k + 1, k + 1 + len(method_body(lines, k))):
+            for j in range(k + 1, function_end(lines, k) + 1):
                 scope[j] = k + 1
     return scope
 
@@ -1653,6 +1743,42 @@ def local_functions(lines, recv=None):
 
 def paren_depth(line):
     return strip_strings(line).count("(") - strip_strings(line).count(")")
+
+
+def open_calls(line):
+    """How many parentheses this line (without its strings) leaves open, outside the parameter list of a function
+    made on it (which signature_end() follows)."""
+    m = FUNC_OPEN.search(line) if "function" in line else None
+    if not m:
+        return line.count("(") - line.count(")")
+    head, rest = line[:m.start()], line[close_paren(line, m.end() - 1) + 1:]
+    return head.count("(") - head.count(")") + rest.count("(") - rest.count(")")
+
+
+def joined_statements(lines):
+    """The lines (without their strings) with each statement that leaves a call open joined into its first line, after
+    line breaks (the arguments of a call can go on over several lines), and the lines it took left empty, so that
+    every line keeps its number; and line number -> the numbers of the lines joined into it. The body of a function
+    made on the way stays where it is: it runs when the function is called, and its lines are read on their own."""
+    out, spans = list(lines), {}
+    for i in range(len(out)):
+        if out[i].count("(") <= out[i].count(")"):
+            continue
+        depth = open_calls(out[i])
+        k = function_end(out, i) if depth > 0 and FUNC_OPEN.search(out[i]) else i
+        taken = []
+        while depth > 0 and k + 1 < len(out):
+            k += 1
+            taken.append(k)
+            depth += open_calls(out[k])
+            if depth > 0 and FUNC_OPEN.search(out[k]):
+                k = function_end(out, k)
+        if taken:
+            out[i] = " ".join([out[i].rstrip()] + [out[k].strip() for k in taken])
+            for k in taken:
+                out[k] = ""
+            spans[i + 1] = [k + 1 for k in taken]
+    return out, spans
 
 
 def statement(lines, i):
@@ -1810,13 +1936,47 @@ def instance_target(expr):
 def destroyed_objects(pairs):
     """The objects whose instances these statements (receivers()) destroy: None for the code's own instance
     (instance_destroy(), also of self or id, outside a with-block), the object named in with (obj_x) or
-    instance_destroy(obj_x), and "?" for an instance the code can't name, whose Destroy event can't be looked up."""
+    instance_destroy(obj_x), and "?" for an instance the code can't name, whose Destroy event can't be looked up.
+    instance_change(obj, true) counts for the instance that runs it: its Destroy and Clean Up events run before it
+    becomes an instance of obj (not with instance_change(obj, false))."""
     out = set()
     for recv, s in pairs:
         for name, args in first_line_calls(s):
             if name == "instance_destroy":
                 tgt = instance_target(split_top(args)[0])
                 out.add(recv if tgt is None else tgt)
+            elif name == "instance_change":
+                parts = split_top(args)
+                if len(parts) < 2 or unwrap(parts[1]) not in ("false", "0"):
+                    out.add(recv)
+    return out
+
+
+def copied_objects(pairs):
+    """(receiver, create) for every instance_copy() in these statements (receivers()): the copy is an instance of the
+    object of the instance that makes it (None for the code's own instance, an object, "?" for one the code can't
+    name), and create says whether it runs its Create event (not with instance_copy(false))."""
+    out = set()
+    for recv, s in pairs:
+        for name, args in first_line_calls(s):
+            if name == "instance_copy":
+                out.add((recv, unwrap(split_top(args)[0]) not in ("false", "0")))
+    return out
+
+
+def activated_objects(pairs):
+    """The objects whose deactivated instances these statements (receivers()) activate: the object named in
+    instance_activate_object(obj_x), "*" for any (instance_activate_all(), the region and layer ones, an instance
+    the code can't name)."""
+    out = set()
+    for _, s in pairs:
+        for name, args in first_line_calls(s):
+            if name == "instance_activate_object":
+                tgt = instance_target(split_top(args)[0])
+                if tgt is not None:     # its own instance, which is active while it runs
+                    out.add("*" if tgt == "?" else tgt)
+            elif name.startswith("instance_activate_"):
+                out.add("*")
     return out
 
 
@@ -1922,8 +2082,9 @@ def decide(report, texts):
                 continue
             unsafe[obj].append("%s %s line %d (%s%s)" % (kind, what, n, where, " via " + via if via else ""))
 
-    # dro_cam_unsafe() is checked once, in Pre-Draw: an object whose drawing code creates a listed object would bring
-    # it in after that check, so it is listed too (until nothing more is added)
+    # dro_cam_unsafe() is checked once, in Pre-Draw, where a deactivated instance doesn't count: an object whose
+    # drawing code creates a listed object, or activates one (instance_activate_object() of it or of an ancestor, or
+    # any object at all), would bring it in after that check, so it is listed too (until nothing more is added)
     def listed(o):
         seen = set()
         while o and o not in seen:
@@ -1932,15 +2093,37 @@ def decide(report, texts):
             seen.add(o)
             o = LAST_PARENTS.get(o)
         return False
+    children = defaultdict(set)
+    for c, p in LAST_PARENTS.items():
+        children[p].add(c)
+
+    def any_listed_below(o):
+        todo, seen = [o], set()
+        while todo:
+            c = todo.pop()
+            if c not in seen:
+                seen.add(c)
+                if listed(c):
+                    return True
+                todo.extend(children.get(c, ()))
+        return False
     grew = True
     while grew:
         grew = False
-        for obj, made in sorted(LAST_CREATES.items()):
+        for obj in sorted(set(LAST_CREATES) | set(LAST_ACTIVATES)):
             if obj in unsafe:
                 continue
-            hit = next((x for x in sorted(made) if listed(x)), None)
+            hit = next((x for x in sorted(LAST_CREATES.get(obj, ())) if listed(x)), None)
             if hit:
                 unsafe[obj].append("its drawing code creates %s, which is on the list" % hit)
+                grew = True
+                continue
+            acts = LAST_ACTIVATES.get(obj, set())
+            hit = next((x for x in sorted(acts - {"*"}) if any_listed_below(x)), None)
+            if hit is None and "*" in acts and unsafe:
+                hit = "instances of any object"
+            if hit:
+                unsafe[obj].append("its drawing code activates %s, which can be on the list" % hit)
                 grew = True
     return fixes, unsafe
 

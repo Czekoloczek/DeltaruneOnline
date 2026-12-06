@@ -715,6 +715,91 @@ class CameraRules(unittest.TestCase):
                                    "gml_Object_obj_mk_Draw_0": "pan();"})
         self.assertIn("obj_mk", unsafe, "a method")
 
+    def test_a_function_given_from_an_instance_s_variable_is_that_variable_s(self):
+        # f = self.scr_tick gives f the function in the instance's variable scr_tick, also where a script has that
+        # name; a bare f = scr_tick gives it the script
+        texts = {"gml_GlobalScript_scr_tick": "function scr_tick()\n{\n    image_index = 1;\n}",
+                 "gml_Object_obj_mk_Draw_0": "f();", "gml_Object_obj_mk_Other_10": "x = camerax() + 320;"}
+        tick = "scr_tick = function()\n{\n    event_user(0);\n};\n"
+        for alias, listed in (("f = self.scr_tick;", True), ("f = obj_mk.scr_tick;", True), ("f = scr_tick;", False)):
+            _, _, unsafe = self.rules(dict(texts, gml_Object_obj_mk_Create_0=tick + alias))
+            self.assertEqual("obj_mk" in unsafe, listed, alias)
+
+    def test_a_default_value_on_the_function_s_first_line_is_read(self):
+        # a call that leaves arg0 out runs its default, camerax(), at the start of the function, so the instance is
+        # made where the camera is; a number written out as the default doesn't depend on it
+        make = "\n{\n    instance_create(arg0, arg1, obj_box);\n}"
+        for sig, listed in (("arg0 = camerax(), arg1 = 0", True), ("arg0 = camerax(),\n    arg1 = 0", True),
+                            ("arg0 = 100, arg1 = 0", False)):
+            _, _, unsafe = self.rules({"gml_GlobalScript_scr_drop": "function scr_drop(%s)%s" % (sig, make),
+                                       "gml_Object_obj_mk_Draw_0": "scr_drop();"})
+            self.assertEqual("obj_mk" in unsafe, listed, "a script: " + sig)
+            _, _, unsafe = self.rules({"gml_Object_obj_mk_Create_0": "drop = function(%s)%s;" % (sig, make),
+                                       "gml_Object_obj_mk_Draw_0": "drop();"})
+            self.assertEqual("obj_mk" in unsafe, listed, "a method: " + sig)
+
+    def test_a_call_whose_camera_argument_is_on_a_later_line_counts(self):
+        # the arguments of a call that goes on over lines are read whole, where the call starts: spawn( with the
+        # camera on the next line makes the instance where the camera is, and so on
+        texts = {"gml_GlobalScript_scr_spawn_at":
+                 "function scr_spawn_at(arg0)\n{\n    instance_create(arg0, 0, obj_box);\n}",
+                 "gml_Object_obj_mk_Create_0": "spawn = scr_spawn_at;"}
+        for draw, listed in (("spawn(\n    camerax() + 320);", True),
+                             ("ds_list_add(global.marks,\n{\n    at: camerax()\n});", True),
+                             ("global.mark = scr_mark(\n    camerax());", True),
+                             ("spawn(\n    100);", False)):
+            _, _, unsafe = self.rules(dict(texts, gml_Object_obj_mk_Draw_0=draw))
+            self.assertEqual("obj_mk" in unsafe, listed, draw)
+
+    def test_a_copy_runs_the_create_event_of_its_instance_s_object(self):
+        # instance_copy(true) makes an instance of the object of the instance that runs it, and runs that object's
+        # Create event; instance_copy(false) doesn't run it
+        reads = "x = camerax() + 320;"
+        for draw, create_of, listed in (("instance_copy(true);", "obj_a", True),
+                                        ("with (obj_b)\n{\n    instance_copy(true);\n}", "obj_b", True),
+                                        ("with (obj_b)\n{\n    instance_copy(true);\n}", "obj_a", False),
+                                        ("instance_copy(false);", "obj_a", False),
+                                        ("with (target)\n{\n    instance_copy(true);\n}", "obj_c", True)):
+            _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": draw, "gml_Object_%s_Create_0" % create_of: reads})
+            self.assertEqual("obj_a" in unsafe, listed, "%s, Create of %s" % (draw, create_of))
+
+    def test_a_call_through_an_instance_changes_state_like_the_function_in_its_variable(self):
+        # self.spawn(...) runs what the instance's variable spawn holds (scr_spawn_at), also where a script named
+        # spawn changes nothing; a bare spawn(...) calls that script
+        texts = {"gml_GlobalScript_scr_spawn_at":
+                 "function scr_spawn_at(arg0)\n{\n    instance_create(arg0, 0, obj_box);\n}",
+                 "gml_GlobalScript_spawn": "function spawn(arg0)\n{\n    return arg0 + 1;\n}",
+                 "gml_Object_obj_mk_Create_0": "self.spawn = scr_spawn_at;"}
+        for draw, listed in (("self.spawn(camerax() + 320);", True), ("obj_mk.spawn(camerax() + 320);", True),
+                             ("self.spawn(100);", False), ("spawn(camerax() + 320);", False)):
+            _, _, unsafe = self.rules(dict(texts, gml_Object_obj_mk_Draw_0=draw))
+            self.assertEqual("obj_mk" in unsafe, listed, draw)
+
+    def test_drawing_code_that_activates_a_listed_object_is_listed(self):
+        # dro_cam_unsafe() is checked in Pre-Draw, where a deactivated instance doesn't count: one that drawing code
+        # activates afterwards would draw with the own view on
+        zoom = {"gml_Object_obj_zoom_Draw_0": "view_camera[0] = cam_zoom;",
+                "gml_GlobalScript_scr_wake": "function scr_wake()\n{\n    instance_activate_object(obj_zoom);\n}"}
+        for draw, listed in (("instance_activate_object(obj_zoom);", True),
+                             ("instance_activate_object(obj_lens);", True), ("instance_activate_all();", True),
+                             ("instance_activate_region(0, 0, 640, 480, true);", True), ("scr_wake();", True),
+                             ("instance_activate_layer(\"Instances\");", True),
+                             ("instance_activate_object(obj_lamp);", False)):
+            _, _, unsafe = self.rules(dict(zoom, gml_Object_obj_a_Draw_0=draw), {"obj_zoom": "obj_lens"})
+            self.assertEqual("obj_a" in unsafe, listed, draw)
+
+    def test_changing_an_instance_runs_its_destroy_and_clean_up_events(self):
+        # instance_change(obj, true) runs the Destroy and Clean Up events of the instance that changes, before it
+        # becomes an instance of obj; instance_change(obj, false) runs neither
+        reads = "instance_create(camerax() + 320, 0, obj_respawn);"
+        own, other = "instance_change(obj_b, true);", "with (obj_c)\n{\n    instance_change(obj_b, true);\n}"
+        for draw, event, listed in ((own, "obj_a_Destroy_0", True), (own, "obj_a_CleanUp_0", True),
+                                    (other, "obj_c_Destroy_0", True), (other, "obj_a_Destroy_0", False),
+                                    ("instance_change(obj_b, false);", "obj_a_Destroy_0", False),
+                                    ("instance_change(obj_b, false);", "obj_a_CleanUp_0", False)):
+            _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": draw, "gml_Object_" + event: reads})
+            self.assertEqual("obj_a" in unsafe, listed, "%s, %s" % (draw, event))
+
     def test_drawing_code_that_gives_the_view_another_camera_counts(self):
         # the restore in Post-Draw writes only to the camera that the view still shows: one switched away from while
         # the own view is on would keep the own position, and the game could switch back to it

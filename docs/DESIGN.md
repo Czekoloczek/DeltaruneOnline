@@ -557,23 +557,29 @@ even its own player. There are three answers, and each can be turned on or off:
   any of them, so they all count), the events it runs through `event_perform()` (every one of the type where the
   number is not written out; a drawing event run that way, other than obj_time's Pre-Draw and Post-Draw (below), is
   that instance's own drawing code, which is read anyway, and the instance exists while it runs), the Destroy and
-  Clean Up events of instances it destroys, the Create events of instances it creates (and their parents'), a
-  parent's event run through `event_inherited()`, and so on from each of those (a Create event that creates another
-  instance, say). A script runs for the instance it is called for, so one called inside `with (obj_x)` runs its user
-  events and `instance_destroy()` for `obj_x`, and one called in the parentheses, as in `with (scr_pick())`, for the
-  instance that runs the `with`. What runs for the instances of an object runs for its children's too, each in its
-  own version of the event. The object an instance is created from is read from its argument
+  Clean Up events of instances it destroys (`instance_change(obj, true)` runs them too, before the instance becomes
+  an `obj`), the Create events of instances it creates (and their parents'), also of a copy (`instance_copy(true)`
+  copies the instance that runs it and runs the copy's Create event), a parent's event run through
+  `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
+  runs for the instance it is called for, so one called inside `with (obj_x)` runs its user events and
+  `instance_destroy()` for `obj_x`, and one called in the parentheses, as in `with (scr_pick())`, for the instance
+  that runs the `with`. What runs for the instances of an object runs for its children's too, each in its own version
+  of the event. The object an instance is created from is read from its argument
   (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through scripts
   that pass their own parameter on (the game's `instance_create` is one), which are resolved where they are called;
   where such a script sets that parameter itself, the objects it sets it to count too, and anything else lists the
   object. What it finds there counts for the object whose drawing code ran them, also when they are reached through
   the scripts that drawing code calls; `script_execute(scr_x, ...)` counts as a call of `scr_x` (one spread over
   several lines keeps them, since the patcher fixes lines by their numbers), and a call whose arguments go on over
-  several lines is read whole. A function kept in a variable is followed too: a method (`shake = function() {...}`,
-  also `shake = method(inst, function() {...})`), a function declared by name in an object's event
+  several lines is read whole, where it starts, also for the camera in its arguments (`spawn(` with `camerax());` on
+  the next line). The default values of a function's parameters count as the first lines of its body, where a call
+  that leaves one out runs them (`function scr_drop(arg0 = camerax())`; one of Chapter 5's methods has defaults like
+  that). A function kept in a variable is followed too: a method (`shake = function() {...}`, also
+  `shake = method(inst, function() {...})`), a function declared by name in an object's event
   (`function shake() {...}`, which the instance keeps in its variable `shake`), or a script or method given to a
-  variable (`f = shake`, `f = scr_x`, `f = method(self, shake)`, also through other such variables), called through
-  its variable in the drawing code or in the scripts and functions that this code runs, and so on. What it creates,
+  variable (`f = shake`, `f = scr_x`, `f = method(self, shake)`, also through other such variables; `f = self.shake`
+  and `f = obj_x.shake` give that instance's variable `shake`, also where a script has that name), called through its
+  variable in the drawing code or in the scripts and functions that this code runs, and so on. What it creates,
   destroys and runs counts as above, from the function in the variable that the call reads: the instance's own
   (`f()`, `with (obj_x) f()`, `obj_x.f()`; `self.f()` and `obj_x.f()` read the variable also where a script has that
   name, which a bare `f()` calls), put there by the code of its object, its parents or children, a `with (obj_x)`
@@ -585,7 +591,8 @@ even its own player. There are three answers, and each can be turned on or off:
   `inst`, whether `f` is a method or a script, and a script given without `method()` or a function declared by name
   in an event for the instance that calls it; what its lines put into variables goes to that instance's
   (`method(obj_b, function() { f = scr_x; })` sets obj_b's `f`). A call through a variable changes state as the
-  function in it does: `spawn(camerax())` where `spawn = scr_spawn_at` counts as `scr_spawn_at(camerax())`. Where
+  function in it does: `spawn(camerax())` where `spawn = scr_spawn_at` counts as `scr_spawn_at(camerax())`, and so
+  does `self.spawn(camerax())` where the instance's `spawn` holds it, also where a script is called `spawn`. Where
   such a function reads or moves the camera, that lists the object; for that a method is found by name, whichever
   object defines it, which errs on the side of listing. A function passed to a script as an argument (a parameter, a
   bare `arg0`, `arg1` and so on in the decompiled code, holds whatever each call passes; `self.arg0` is the
@@ -631,19 +638,19 @@ even its own player. There are three answers, and each can be turned on or off:
     files, and the handshake refuses a different `data.win`. An empty file is not an error: `export_code.csx` writes
     it whole or not at all, so it means that no object has a parent, and the build output says so.
 
-  For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127
-  objects that keep the own camera off. An object whose drawing code creates one of those is listed too, since the
-  list is checked once per frame, in Pre-Draw. In 55 of the 152 Dark World rooms (14 of the 36 garden rooms) no such
-  object is placed or created at room start; many others hold one from the start, for example the culling manager
-  that every culled object creates. One created later (a talk bubble, say) turns the own camera off while it
-  exists. The
-  analysis reads the decompiler's output line by line and is deliberately cautious, but it is an analysis, not a
-  proof: a desync shows in the status line, and `tools/diff_state.py` names the object. The price of the fixed
-  lines is visual: where drawing code also uses such a value, players 2 and 3 with the own view moved see that
-  part where the shared view would show it: the party's HP panel that stays up after an overworld hit (in a room
-  with overworld bullets such as the scissor flowers it can stay until the menu is opened), the Dark World menu
-  panels sliding out for 2 to 3 frames after the menu closes, and a textbox frame left for a few frames after a
-  dialogue.
+  For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127 objects
+  that keep the own camera off. An object whose drawing code creates one of those, or activates one
+  (`instance_activate_object()` of it or of a parent, `instance_activate_all()`), is listed too, since the list is
+  checked once per frame, in Pre-Draw, where a deactivated instance doesn't count. In 55 of the 152 Dark World rooms
+  (14 of the 36 garden rooms) no such object is placed or created at room start; many others hold one from the start,
+  for example the culling manager that every culled object creates. One created later (a talk bubble, say) turns the
+  own camera off while it exists. The analysis reads the decompiler's output line by line and is deliberately
+  cautious, but it is an analysis, not a proof: a desync shows in the status line, and `tools/diff_state.py` names
+  the object. The price of the fixed lines is visual: where drawing code also uses such a value, players 2 and 3 with
+  the own view moved see that part where the shared view would show it: the party's HP panel that stays up after an
+  overworld hit (in a room with overworld bullets such as the scissor flowers it can stay until the menu is opened),
+  the Dark World menu panels sliding out for 2 to 3 frames after the menu closes, and a textbox frame left for a few
+  frames after a dialogue.
 
 ## Virtual audio clock
 
