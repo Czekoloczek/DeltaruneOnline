@@ -28,20 +28,23 @@ lists the object: the patcher's calls there would move the view in the middle of
 events of the instances it destroys (instance_change(obj, true) runs them too: destroyed_objects), the Create events
 of the instances it creates (and their parents'), also of a copy (instance_copy(true) copies the instance that runs
 it: copied_objects), a parent's event through event_inherited(), and so on from each of those. A script runs for the
-instance it is called for, so one called inside with (obj_x) runs these for obj_x, and one called in the parentheses,
-as in with (scr_pick()), for the instance that runs the with. What runs for the instances of an object runs for its
-children's too, each in its own version of the event. The object of a new instance is read from its argument
-(create_targets), also through scripts that pass their own parameter on, which are resolved where they are called
-(unless the script sets that parameter itself). An instance the analysis can't name (a variable, other) could be any
-object, so its events can't be looked up: that puts the object on the list, and so does an event that the analysis
-can't name. A name read as receiver.name counts only where the receiver can be the object (its family, other, a
-variable or an array element). A script that returns a value computed from such a variable carries it to its caller
-(scripts run in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that
-does. A script that returns what a state-changing call gives (return instance_create(...)) changes state.
-script_execute(scr_x, ...) reads as scr_x(...), on the same lines (direct_calls), and a call whose arguments go on
-over several lines is read whole, where it starts (statement, joined_statements: also the camera in its arguments).
-The default values of a function's parameters are the first lines of its body, where a call that leaves one out runs
-them (function_lines).
+instance it is called for, so one called inside with (obj_x) runs these for obj_x (also where those parentheses go on
+over several lines: with_scan), and one called in the parentheses, as in with (scr_pick()), for the instance that
+runs the with. What runs for the instances of an object runs for its children's too, each in its own version of the
+event. The object of a new instance is read from its argument (create_targets), also through scripts that pass their
+own parameter on (a chain of them to its end), which are resolved where they are called (unless the script sets that
+parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events can't
+be looked up: that puts the object on the list, and so does an event that the analysis can't name. A name read as
+receiver.name counts only where the receiver can be the object (its family, other, a variable or an array element). A
+script that returns a value computed from such a variable carries it to its caller (scripts run in the caller's
+scope); a method (a function kept in a variable) that mentions it counts as one that does. A script that returns what
+a state-changing call gives (return instance_create(...)) changes state, and a camera value in the arguments of a
+call that changes state counts also where the script stores something of its own (Body.calls). What the scripts do is
+read again until nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines
+(direct_calls), and a call whose arguments go on over several lines is read whole, where it starts (statement,
+joined_statements: also the camera in its arguments). The default values of a function's parameters are the first
+lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
+variable_global_set("menuno", 1) there sets a menu value (signature_defaults).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
 function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g
@@ -376,6 +379,34 @@ def strip_strings(text):
     return "".join(out)
 
 
+def strip_comments(text):
+    """The code without its // comments, its strings kept as they are (strip_strings() blanks those too): with no
+    comment left, strip_strings() of the result keeps every character in its place."""
+    out, q, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\n":
+            q = None
+        elif q:
+            if c == "\\" and i + 1 < len(text) and text[i + 1] != "\n":
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            if end < 0:
+                break
+            i = end
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 class Assignment:
     """One `[var ]target op value[;]` line, read by match_assign: group() and span() for var, lhs, op and rhs, as a
     regular expression's match gives them."""
@@ -488,14 +519,18 @@ DEFAULT = re.compile(r"\s*([A-Za-z_]\w*)\s*=(?!=)(.*)", re.S)
 
 def signature_defaults(lines, i):
     """The default values in the parameter list of the function that starts on line i, its first line included, each
-    as name = value; on one line: a call that leaves the parameter out runs it, at the start of the function."""
-    sig = strip_strings("\n".join(lines[i:signature_end(lines, i) + 1]))
+    as name = value; on one line: a call that leaves the parameter out runs it, at the start of the function. A value
+    keeps its strings (variable_global_set("menuno", 1) names the global it sets) and loses its // comments."""
+    raw = strip_comments("\n".join(lines[i:signature_end(lines, i) + 1]))
+    sig = strip_strings(raw)    # every character in its place, since raw has no comment left
     m = FUNC_OPEN.search(sig)
-    out = []
+    out, pos = [], m.end() if m else 0
     for part in split_top(sig[m.end():close_paren(sig, m.end() - 1)]) if m else ():
         d = DEFAULT.match(part)
         if d:
-            out.append("%s = %s;" % (d.group(1), " ".join(t.strip() for t in d.group(2).split("\n")).strip()))
+            value = raw[pos + d.start(2):pos + len(part)]
+            out.append("%s = %s;" % (d.group(1), " ".join(t.strip() for t in value.split("\n")).strip()))
+        pos += len(part) + 1
     return out
 
 
@@ -594,9 +629,9 @@ class Body:
         gated = bool(re.search(r"\?|&&|\|\||\band\b|\bor\b", expr)) and self.is_cam(expr, tainted)
         under = under or gated
         for kind, name, key in self.effect_calls(expr):
-            if key and self.fn(key, "stores") and not self.var_mode:
-                continue
-            # the camera has to reach this call's own arguments: draw_text(xx, y, f(z)) does not hand xx to f
+            # also where the callee stores something itself (its stores above): scr_spawn_at(camerax()) makes its
+            # instance where the camera is, however harmless what the script keeps for itself.
+            # The camera has to reach this call's own arguments: draw_text(xx, y, f(z)) does not hand xx to f
             texts = args.get(name, [expr])
             arg_cam = any(self.is_cam(t, tainted) for t in texts)
             if under:
@@ -750,33 +785,34 @@ def script_info(funcs, held=(), fields=()):
     and what camera-derived state they store themselves (in the caller's scope). `held` names the variables whose call
     runs a function that changes state (analyze()): a call of one changes state like a call of such a script.
     `fields` the same for a call that names an instance (self.f(), obj_x.f()), which reads the variable also where a
-    script has that name: under "." + name (call_keys())."""
+    script has that name: under "." + name (call_keys()).
+    The scripts are read again until nothing is added, with no limit on the passes: a pass only adds (a flag, or a
+    store by kind, target and callee), and each one that is not the last adds something, of which the scripts' code
+    holds only so many. So this always ends, and only where every summary is complete (a chain of scripts can take
+    a pass per script)."""
     info = {name: {"reads": False, "writes": False, "effects": False, "returns": False, "stores": []}
             for name in funcs}
     for name in held:
         info.setdefault(name, {"reads": False, "writes": False, "effects": True, "returns": False, "stores": []})
     for name in fields:
         info["." + name] = {"reads": False, "writes": False, "effects": True, "returns": False, "stores": []}
-    for _ in range(50):
+    known = {name: set() for name in funcs}     # (kind, target, via) of the stores in info
+    changed = True
+    while changed:
         changed = False
         for name, (_, params, lines) in funcs.items():
             b = Body(lines, params, info).scan()
-            stores, seen = [], set()
             for h in b.hits:
                 key = (h[0], h[2], h[4])
-                if h[2] != "exit" and key not in seen:
-                    seen.add(key)
-                    stores.append(h)
+                if h[2] != "exit" and key not in known[name]:
+                    known[name].add(key)
+                    info[name]["stores"].append(h)
+                    changed = True
             new = {"reads": b.reads, "writes": b.writes, "effects": b.effects or b.writes, "returns": b.returns}
             for k, v in new.items():
                 if v and not info[name][k]:
                     info[name][k] = True
                     changed = True
-            if seen - {(h[0], h[2], h[4]) for h in info[name]["stores"]}:
-                info[name]["stores"] = stores
-                changed = True
-        if not changed:
-            break
     return info
 
 
@@ -1010,17 +1046,18 @@ def analyze(texts, parents=None):
             functions_cache[key] = out
         return functions_cache[key]
     # scripts that make an instance of an object their caller passes (the game's instance_create is one): the
-    # argument positions, so that a call names the object
+    # argument positions, so that a call names the object. Read again until nothing is added, with no limit on the
+    # passes (each one that is not the last adds a position, and there are only so many), so a chain of such scripts
+    # is followed to its end, however long
     wrappers = {f: set() for f in funcs}
-    for _ in range(50):
+    grew = True
+    while grew:
         grew = False
         for f, (_, params, lines) in funcs.items():
             for r in create_targets("\n".join(lines), params, wrappers):
                 if isinstance(r, int) and r not in wrappers[f]:
                     wrappers[f].add(r)
                     grew = True
-        if not grew:
-            break
 
     obj_entries = defaultdict(list)   # object -> all its code entries
     for entry in texts:
@@ -1619,21 +1656,34 @@ def with_scan(lines, recv=None):
     """(index, line, receiver) for the non-empty lines of this code (stripped), where the receiver is the instance the
     line runs for: recv outside any with-block, the object inside with (obj_x), and "?" inside a with-block over an
     instance the code can't name. The with line itself runs for the enclosing receiver; only its block runs for the
-    target. The with line is read without its strings and a // comment after it (the line yielded keeps them)."""
+    target. The with line is read without its strings and a // comment after it (the line yielded keeps them), and
+    where its parentheses go on over several lines, with the lines that close them, which run for the enclosing
+    receiver too (with ( with obj_x on the next line and ) on the one after)."""
     withs = []
+    head = None     # (indentation, text so far) of a with line whose parentheses are still open
     for i, line in enumerate(lines):
         s = line.strip()
         if not s:
             continue
         ind = len(line) - len(line.lstrip(" "))
-        while withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
+        while head is None and withs and (ind < withs[-1][0] or (ind == withs[-1][0] and s not in ("{", "}"))):
             withs.pop()
         cur = withs[-1][1] if withs else recv
         yield i, s, cur
-        m = WITH_LINE.match(strip_strings(s).rstrip())
+        plain = strip_strings(s).rstrip()
+        if head is not None:
+            head = (head[0], head[1] + " " + plain.strip())
+        elif re.match(r"with\s*\(", plain):
+            head = (ind, plain)
+        else:
+            continue
+        if paren_depth(head[1]) > 0:
+            continue
+        m = WITH_LINE.match(head[1])
         if m:
             t = instance_target(m.group(1))
-            withs.append((ind, cur if t is None else t))    # self inside a with-block
+            withs.append((head[0], cur if t is None else t))    # self inside a with-block
+        head = None
 
 
 def calls_of(s, cur):

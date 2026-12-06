@@ -800,6 +800,56 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": draw, "gml_Object_" + event: reads})
             self.assertEqual("obj_a" in unsafe, listed, "%s, %s" % (draw, event))
 
+    def test_a_call_s_camera_argument_counts_also_where_the_callee_stores_something(self):
+        # scr_spawn_at keeps a value for itself (marker, which only drawing code reads) and makes an instance where
+        # its caller says: scr_spawn_at(camerax()) makes it where the camera is, scr_spawn_at(100) doesn't
+        texts = {"gml_GlobalScript_scr_spawn_at":
+                 "function scr_spawn_at(arg0)\n{\n    marker = cameray();\n    instance_create(arg0, 0, obj_box);\n}"}
+        for draw, listed in (("scr_spawn_at(camerax() + 320);", True), ("scr_spawn_at(100);", False)):
+            _, _, unsafe = self.rules(dict(texts, gml_Object_obj_mk_Draw_0=draw))
+            self.assertEqual("obj_mk" in unsafe, listed, draw)
+
+    def test_script_summaries_are_read_until_nothing_is_added(self):
+        # each pass carries what a script stores one caller further: a chain of 60 scripts takes 60 passes, more
+        # than the old limit of 50
+        texts = {"gml_GlobalScript_scr_step_%02d" % k:
+                 "function scr_step_%02d()\n{\n    scr_step_%02d();\n}" % (k, k + 1) for k in range(59)}
+        texts["gml_GlobalScript_scr_step_59"] = "function scr_step_59()\n{\n    x = camerax();\n}"
+        _, _, unsafe = self.rules(dict(texts, gml_Object_obj_far_Draw_0="scr_step_00();"))
+        self.assertIn("obj_far", unsafe)
+
+    def test_a_chain_of_scripts_that_pass_the_object_on_is_followed_to_its_end(self):
+        # each pass finds one more script that hands its caller's object on to the next: 60 of them take 60 passes
+        texts = {"gml_GlobalScript_scr_make_%02d" % k:
+                 "function scr_make_%02d(arg0)\n{\n    scr_make_%02d(arg0);\n}" % (k, k + 1) for k in range(59)}
+        texts["gml_GlobalScript_scr_make_59"] = "function scr_make_59(arg0)\n{\n    instance_create(0, 0, arg0);\n}"
+        texts["gml_Object_obj_spawn_Create_0"] = "x = camerax();"
+        _, _, unsafe = self.rules(dict(texts, gml_Object_obj_far_Draw_0="scr_make_00(obj_spawn);"))
+        self.assertIn("obj_far", unsafe)
+
+    def test_a_menu_value_set_in_a_default_value_is_no_guarantee(self):
+        # a call that leaves the parameter out runs its default value, which names the global in a string, also
+        # after a // comment in a parameter list over several lines
+        body = {"gml_Object_obj_mn_Draw_0":
+                "if (global.menuno == 1)\n{\n    instance_create(camerax(), 0, obj_box);\n}",
+                "gml_Object_obj_open_Draw_0": "scr_open();"}
+        for sig, listed in (('function scr_open(arg0 = variable_global_set("menuno", 1))', True),
+                            ('function scr_open(arg0 = 0, // the slot\n    arg1 = variable_global_set("menuno", 1))',
+                             True),
+                            ('function scr_open(arg0 = variable_global_set("menuno", 0))', False),
+                            ('function scr_open(arg0 = variable_global_set("lastroom", 1))', False)):
+            _, _, unsafe = self.rules(dict(body, gml_GlobalScript_scr_open=sig + "\n{\n    return arg0;\n}"))
+            self.assertEqual("obj_mn" in unsafe, listed, sig)
+
+    def test_a_with_header_over_several_lines_names_its_block_s_instance(self):
+        # with ( with the instance on the next line, and ) on the one after: the block runs for that instance, not
+        # for the one that runs the with
+        for head in ("with (\n    obj_target\n)", "with (obj_target\n)", "with (\n    obj_target)"):
+            for reads, listed in (("obj_target", True), ("obj_a", False)):
+                _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": head + "\n{\n    event_user(0);\n}",
+                                           "gml_Object_%s_Other_10" % reads: "x = camerax();"})
+                self.assertEqual("obj_a" in unsafe, listed, "%s, Other_10 of %s" % (head, reads))
+
     def test_drawing_code_that_gives_the_view_another_camera_counts(self):
         # the restore in Post-Draw writes only to the camera that the view still shows: one switched away from while
         # the own view is on would keep the own position, and the game could switch back to it

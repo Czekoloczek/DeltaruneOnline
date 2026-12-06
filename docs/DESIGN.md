@@ -561,20 +561,22 @@ even its own player. There are three answers, and each can be turned on or off:
   an `obj`), the Create events of instances it creates (and their parents'), also of a copy (`instance_copy(true)`
   copies the instance that runs it and runs the copy's Create event), a parent's event run through
   `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
-  runs for the instance it is called for, so one called inside `with (obj_x)` runs its user events and
-  `instance_destroy()` for `obj_x`, and one called in the parentheses, as in `with (scr_pick())`, for the instance
-  that runs the `with`. What runs for the instances of an object runs for its children's too, each in its own version
-  of the event. The object an instance is created from is read from its argument
-  (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through scripts
-  that pass their own parameter on (the game's `instance_create` is one), which are resolved where they are called;
-  where such a script sets that parameter itself, the objects it sets it to count too, and anything else lists the
-  object. What it finds there counts for the object whose drawing code ran them, also when they are reached through
-  the scripts that drawing code calls; `script_execute(scr_x, ...)` counts as a call of `scr_x` (one spread over
-  several lines keeps them, since the patcher fixes lines by their numbers), and a call whose arguments go on over
-  several lines is read whole, where it starts, also for the camera in its arguments (`spawn(` with `camerax());` on
-  the next line). The default values of a function's parameters count as the first lines of its body, where a call
-  that leaves one out runs them (`function scr_drop(arg0 = camerax())`; one of Chapter 5's methods has defaults like
-  that). A function kept in a variable is followed too: a method (`shake = function() {...}`, also
+  runs for the instance it is called for, so one called inside `with (obj_x)` (also where its parentheses go on over
+  several lines) runs its user events and `instance_destroy()` for `obj_x`, and one called in the parentheses, as in
+  `with (scr_pick())`, for the instance that runs the `with`. What runs for the instances of an object runs for its
+  children's too, each in its own version of the event. The object an instance is created from is read from its
+  argument (`instance_create_layer(x, y, layer, obj, struct)` creates `obj`, whatever the struct names), also through
+  scripts that pass their own parameter on (the game's `instance_create` is one; a chain of them is followed to its
+  end), which are resolved where they are called; where such a script sets that parameter itself, the objects it sets
+  it to count too, and anything else lists the object. What it finds there counts for the object whose drawing code
+  ran them, also when they are reached through the scripts that drawing code calls; `script_execute(scr_x, ...)`
+  counts as a call of `scr_x` (one spread over several lines keeps them, since the patcher fixes lines by their
+  numbers), and a call whose arguments go on over several lines is read whole, where it starts, also for the camera
+  in its arguments (`spawn(` with `camerax());` on the next line). The default values of a function's parameters
+  count as the first lines of its body, where a call that leaves one out runs them
+  (`function scr_drop(arg0 = camerax())`; one of Chapter 5's methods has defaults like that), strings included, so a
+  default that sets a menu value by name (`arg0 = variable_global_set("menuno", 1)`) counts as below. A function kept
+  in a variable is followed too: a method (`shake = function() {...}`, also
   `shake = method(inst, function() {...})`), a function declared by name in an object's event
   (`function shake() {...}`, which the instance keeps in its variable `shake`), or a script or method given to a
   variable (`f = shake`, `f = scr_x`, `f = method(self, shake)`, also through other such variables; `f = self.shake`
@@ -592,23 +594,26 @@ even its own player. There are three answers, and each can be turned on or off:
   in an event for the instance that calls it; what its lines put into variables goes to that instance's
   (`method(obj_b, function() { f = scr_x; })` sets obj_b's `f`). A call through a variable changes state as the
   function in it does: `spawn(camerax())` where `spawn = scr_spawn_at` counts as `scr_spawn_at(camerax())`, and so
-  does `self.spawn(camerax())` where the instance's `spawn` holds it, also where a script is called `spawn`. Where
-  such a function reads or moves the camera, that lists the object; for that a method is found by name, whichever
-  object defines it, which errs on the side of listing. A function passed to a script as an argument (a parameter, a
-  bare `arg0`, `arg1` and so on in the decompiled code, holds whatever each call passes; `self.arg0` is the
-  instance's variable), or kept in an array or a struct, is not followed. A user event run on, or the destruction or
-  creation of, an instance the analysis can't name (a variable, `other`, an object number the decompiler left as a
-  number) lists the object too, since its events can't be looked up, and so does an event that `event_perform()` runs
-  where the type is not written out, or that `event_perform_object()` runs. A run of obj_time's Pre-Draw or Post-Draw
+  does `self.spawn(camerax())` where the instance's `spawn` holds it, also where a script is called `spawn`; a camera
+  value in the arguments of a call that changes state counts also where the function keeps something of its own as
+  well (`marker = cameray()` in `scr_spawn_at`). Where such a function reads or moves the camera, that lists the
+  object; for that a method is found by name, whichever object defines it, which errs on the side of listing. A
+  function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
+  holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
+  followed. A user event run on, or the destruction or creation of, an instance the analysis can't name (a variable,
+  `other`, an object number the decompiler left as a number) lists the object too, since its events can't be looked
+  up, and so does an event that `event_perform()` runs where the type is not written out, or that
+  `event_perform_object()` runs. A run of obj_time's Pre-Draw or Post-Draw
   (`with (obj_time) event_perform(ev_draw, ev_draw_post)`) lists the object as well: the patcher's calls there would
   move the view to the own camera or back in the middle of drawing, or keep the own view after the restore. A script
   that answers under a camera condition ("is this on screen?") counts as a camera read, one that returns what a
   state-changing call gives (`return instance_create(...)`) counts as changing state, a with-block over a camera
   expression counts as a camera condition, and collision events count as logic. A script that returns a value
-  computed from a variable that drawing code set from the camera carries that value to its caller. A target chosen by
-  the camera (an index such as `global.slot[floor(camerax())]`, or an instance found at the camera position) counts
-  even when the value written is a constant, and a write through an accessor (`m[? key]`) goes into a data structure,
-  also through a local variable.
+  computed from a variable that drawing code set from the camera carries that value to its caller. What a script does
+  is summed up for its callers and read again until nothing is added, however long the chain of scripts that call
+  each other. A target chosen by the camera (an index such as `global.slot[floor(camerax())]`, or an instance found
+  at the camera position) counts even when the value written is a constant, and a write through an accessor
+  (`m[? key]`) goes into a data structure, also through a local variable.
   - a value stored straight from a camera read into a global, a data structure, or a variable that some logic
     reads (the object's own events outside drawing, its parents' and children's, the scripts they call, or any
     `obj.var`), is computed from the shared camera: the line's right-hand side becomes
