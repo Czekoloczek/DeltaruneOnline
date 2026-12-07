@@ -9,7 +9,8 @@ value reaches the game state, which must be the same on every machine.
 
 analyze() reads every such event line by line (the decompiler's output is regular enough for that) and lists:
 
-  write    a camera is moved, or the view gets another camera (or one is destroyed)
+  write    a camera is moved, or the view gets another camera (or one is destroyed), or obj_time, whose events put
+           the shared camera back, stops (it is deactivated, destroyed or turned into another object)
   store    a value computed from the camera goes into the game state, or goes where the camera decides (an index or
            an instance chosen from it: global.slot[floor(camerax())] = 1)
   branch   state changes only when a condition on the camera holds (for example an object that culls itself when
@@ -34,17 +35,21 @@ runs the with. What runs for the instances of an object runs for its children's 
 event. The object of a new instance is read from its argument (create_targets), also through scripts that pass their
 own parameter on (a chain of them to its end), which are resolved where they are called (unless the script sets that
 parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events can't
-be looked up: that puts the object on the list, and so does an event that the analysis can't name. A name read as
-receiver.name counts only where the receiver can be the object (its family, other, a variable or an array element). A
-script that returns a value computed from such a variable carries it to its caller (scripts run in the caller's
-scope); a method (a function kept in a variable) that mentions it counts as one that does. A script that returns what
-a state-changing call gives (return instance_create(...)) changes state, and a camera value in the arguments of a
-call that changes state counts also where the script stores something of its own (Body.calls). What the scripts do is
-read again until nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines
-(direct_calls), and a call whose arguments go on over several lines is read whole, where it starts (statement,
-joined_statements: also the camera in its arguments). The default values of a function's parameters are the first
-lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
-variable_global_set("menuno", 1) there sets a menu value (signature_defaults).
+be looked up: that puts the object on the list, and so does an event that the analysis can't name. So does code that
+can deactivate obj_time (instance_deactivate_object() of it, of an ancestor or of an instance it can't name,
+instance_deactivate_all() and the region and layer ones, but not instance_deactivate_all(true) that obj_time runs
+itself: stopped_objects), destroy it or turn it into another object: obj_time's Post-Draw puts the shared camera
+back, and its Begin Step does where that didn't run, and neither runs then. A name read as receiver.name counts only
+where the receiver can be the object (its family, other, a variable or an array element). A script that returns a
+value computed from such a variable carries it to its caller (scripts run in the caller's scope); a method (a
+function kept in a variable) that mentions it counts as one that does. A script that returns what a state-changing
+call gives (return instance_create(...)) changes state, and a camera value in the arguments of a call that changes
+state counts also where the script stores something of its own (Body.calls). What the scripts do is read again until
+nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines (direct_calls), and
+a call whose arguments go on over several lines is read whole, where it starts (statement, joined_statements: also
+the camera in its arguments). The default values of a function's parameters are the first lines of its body, where a
+call that leaves one out runs them (function_lines), with their strings: variable_global_set("menuno", 1) there sets
+a menu value (signature_defaults).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
 function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g
@@ -1104,12 +1109,12 @@ def analyze(texts, parents=None):
         return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
 
     def runs_of(entry):
-        """(events run, destroyed instances, made objects, copies, activated objects) of the entry's code
-        (reach_parts), with each script and each function kept in a variable that it calls read for the instance it
-        runs for (receivers(), functions()), not as the entry's own code: events_run(), destroyed_objects(), the
-        objects whose instances it makes (create_targets), "?" for one it can't name, copied_objects() and
-        activated_objects(). An object that a script's parameter names is decided where the script is called; one
-        that a parameter of a function kept in a variable names can't be."""
+        """(events run, destroyed instances, made objects, copies, activated objects, stopped instances) of the
+        entry's code (reach_parts), with each script and each function kept in a variable that it calls read for the
+        instance it runs for (receivers(), functions()), not as the entry's own code: events_run(),
+        destroyed_objects(), the objects whose instances it makes (create_targets), "?" for one it can't name,
+        copied_objects(), activated_objects() and stopped_objects(). An object that a script's parameter names is
+        decided where the script is called; one that a parameter of a function kept in a variable names can't be."""
         if entry not in runs_cache:
             live, _ = reach_parts(entry)
             m = OBJ_EVENT.match(entry)
@@ -1125,7 +1130,7 @@ def analyze(texts, parents=None):
                 else:
                     made |= {"?" if isinstance(r, int) else r for r in create_targets("\n".join(x), (), wrappers)}
             runs_cache[entry] = (events_run(pairs), destroyed_objects(pairs), made, copied_objects(pairs),
-                                 activated_objects(pairs))
+                                 activated_objects(pairs), stopped_objects(pairs))
         return runs_cache[entry]
 
     def chain_of(o):
@@ -1164,15 +1169,17 @@ def analyze(texts, parents=None):
 
     def traverse():
         """(events, unknown): the Draw-time events and everything they run right away, as (label, entry, owner:
-        whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED or HOOK_RUN) what
-        it does that the analysis can't follow, as (kind, what, where): instances and events it can't name, and runs
-        of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera. Fills
-        LAST_CREATES and LAST_ACTIVATES."""
+        whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED, HOOK_RUN or
+        TIME_OFF) what lists it with no line of its own to show, as (kind, what, where): instances and events it
+        can't name, runs of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera,
+        and code that stops obj_time (stopped_objects(), or destroys it), whose events put the shared camera back.
+        Fills LAST_CREATES and LAST_ACTIVATES."""
         events, unknown = [], defaultdict(list)
         LAST_CREATES.clear()
         LAST_ACTIVATES.clear()
         reach_cache.clear()
         runs_cache.clear()
+        time_chain = chain_of("obj_time")   # what names obj_time's instance: obj_time and its ancestors
         for entry in sorted(texts):
             m = OBJ_EVENT.match(entry)
             if not m or m.group("ev") not in DRAW_EVENTS:
@@ -1191,7 +1198,9 @@ def analyze(texts, parents=None):
             # can't name (a variable, other) could be any object, so its events can't be looked up: that puts this
             # object on the list, and so does an event it can't name. So does a run of obj_time's Pre-Draw or
             # Post-Draw: the patcher's calls there would move the view to the own camera or back in the middle of
-            # drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next step.
+            # drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next step. And
+            # so does code that can deactivate obj_time, destroy it or turn it into another object: the shared camera
+            # comes back in obj_time's Post-Draw (and in its Begin Step where that didn't run), and neither runs then.
             src = entry[len("gml_Object_"):]
             made_all, activated_all = set(), set()
             todo, seen = [(entry, obj)], {(entry, obj)}
@@ -1203,8 +1212,16 @@ def analyze(texts, parents=None):
                     todo.append((e, owner))
             while todo:
                 cur, owner = todo.pop(0)
-                run, destroyed, made_here, copied, activated = runs_of(cur)
+                run, destroyed, made_here, copied, activated, stopped = runs_of(cur)
                 activated_all |= activated
+                # an instance the code can't name that it destroys is listed below anyway
+                for target, spared in sorted(stopped | {(t, False) for t in destroyed if t != "?"}, key=str):
+                    t = target or owner
+                    # instance_deactivate_all(true) keeps the instance that runs it: obj_time's own keeps obj_time
+                    kept = spared is not False and (spared or owner) == "obj_time"
+                    if (t in ("*", "?") or t in time_chain) and not kept:
+                        unknown[(obj, TIME_OFF)].append(("write", "camera", "obj_time stopped with %s (%s)" % (
+                            "any instance" if t == "*" else "an instance" if t == "?" else t, cur)))
                 for target, ev in sorted(run, key=str):
                     if target == "?" or ev == "?":
                         unknown[(obj, UNNAMED)].append(("store", "call event", "%s of %s (%s)" % (
@@ -1408,9 +1425,10 @@ def analyze(texts, parents=None):
 
 DOT_READ = re.compile(r"(?:\b([A-Za-z_]\w*)|\])\s*\.\s*([A-Za-z_]\w*)")
 INHERITED = re.compile(r"\bevent_inherited\s*\(")
-# the labels of what drawing code does that the analysis can't follow (analyze(), traverse())
+# the labels of what lists a drawing object with no line of its own to show (analyze(), traverse())
 UNNAMED = "(instances the analysis can't name, used while %s draws)"
 HOOK_RUN = "(obj_time's Pre-Draw or Post-Draw, where the patcher moves the camera, run while %s draws)"
+TIME_OFF = "(obj_time, whose Post-Draw and Begin Step put the shared camera back, stopped while %s draws)"
 
 
 # a method made on the line: name = function(...) {...}, or name = method(inst, function(...) {...}), bound to inst
@@ -2027,6 +2045,31 @@ def activated_objects(pairs):
                     out.add("*" if tgt == "?" else tgt)
             elif name.startswith("instance_activate_"):
                 out.add("*")
+    return out
+
+
+def stopped_objects(pairs):
+    """(target, spared) for every call in these statements (receivers()) that can deactivate an instance or turn it
+    into an instance of another object, so that its own events no longer run: target is the object named in
+    instance_deactivate_object(obj_x), the receiver (None for the code's own instance, "?" for one the code can't
+    name) for instance_deactivate_object(self) and for instance_change() (whatever its second argument), "?" for an
+    instance named some other way, and "*" for any (instance_deactivate_all(), instance_deactivate_region() and
+    instance_deactivate_layer(): any instance can be in the region or on the layer); spared is the receiver that stays
+    active where the call keeps the instance that runs it (instance_deactivate_all(true) and the region one with its
+    notme argument true), False where none does."""
+    out = set()
+    for recv, s in pairs:
+        for name, args in first_line_calls(s):
+            parts = [unwrap(a) for a in split_top(args)]
+            if name == "instance_deactivate_object":
+                tgt = instance_target(parts[0])
+                out.add((recv if tgt is None else tgt, False))
+            elif name in ("instance_deactivate_all", "instance_deactivate_region", "instance_deactivate_layer"):
+                notme = {"instance_deactivate_all": 0, "instance_deactivate_region": 5}.get(name)
+                keep = notme is not None and len(parts) > notme and parts[notme] in ("true", "1")
+                out.add(("*", recv if keep else False))
+            elif name == "instance_change":
+                out.add((recv, False))
     return out
 
 

@@ -862,6 +862,33 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules({"gml_Object_obj_zoom_Draw_0": line})
             self.assertEqual(dict(unsafe), {}, line)
 
+    def test_drawing_code_that_stops_obj_time_counts(self):
+        # obj_time's Post-Draw puts the shared camera back, and its Begin Step does where that didn't run: neither runs
+        # while obj_time is deactivated, nor once it is destroyed or turned into another object (obj_ctrl is its parent)
+        more = {"gml_GlobalScript_scr_freeze": "function scr_freeze()\n{\n    instance_deactivate_all(true);\n}",
+                "gml_Object_obj_pause_Create_0": "instance_deactivate_all(true);"}
+        for draw, listed in (("instance_deactivate_all(true);", True), ("instance_deactivate_object(obj_time);", True),
+                             ("instance_deactivate_object(obj_ctrl);", True),
+                             ("instance_deactivate_object(target);", True),
+                             ("instance_deactivate_region(0, 0, 640, 480, false, true);", True),
+                             ("instance_deactivate_layer(\"Instances\");", True), ("scr_freeze();", True),
+                             ("instance_create(0, 0, obj_pause);", True),
+                             ("with (obj_time)\n{\n    instance_deactivate_object(self);\n}", True),
+                             ("instance_destroy(obj_time);", True),
+                             ("with (obj_time)\n{\n    instance_change(obj_lamp, false);\n}", True),
+                             ("instance_deactivate_object(obj_lamp);", False),
+                             ("instance_deactivate_object(self);", False), ("instance_destroy(obj_lamp);", False),
+                             ("with (obj_time)\n{\n    instance_deactivate_all(true);\n}", False)):
+            _, _, unsafe = self.rules(dict(more, gml_Object_obj_a_Draw_0=draw), {"obj_time": "obj_ctrl"})
+            self.assertEqual("obj_a" in unsafe, listed, draw)
+
+    def test_obj_time_s_own_call_that_keeps_it_running_is_no_hit(self):
+        # instance_deactivate_all(true) keeps the instance that runs it, so obj_time's own leaves obj_time running
+        for draw, listed in (("instance_deactivate_all(true);", False), ("instance_deactivate_all(false);", True),
+                             ("instance_deactivate_object(self);", True)):
+            _, _, unsafe = self.rules({"gml_Object_obj_time_Draw_76": draw})
+            self.assertEqual("obj_time" in unsafe, listed, draw)
+
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",

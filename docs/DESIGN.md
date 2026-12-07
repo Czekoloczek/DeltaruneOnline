@@ -539,12 +539,14 @@ even its own player. There are three answers, and each can be turned on or off:
   position back (`dronline_cam_end`, also called defensively at the start of the next Begin Step), into the camera
   it moved and only while the view still shows that one: its handle could be another camera's by then. Drawing
   code that gives the view another camera keeps the own camera off (below), since the camera it switched away from
-  would keep the own position. A camera that follows an instance (the game sets one with `camera_set_view_target`
-  in its dash and platforming sections) is moved by the engine itself, maybe after Pre-Draw, so the own view stays
-  shared while one is set. So it does while the own character is hidden: in climbing sections the mod hides the
-  party members and gives the players other objects to steer. There is still one view, so every Draw event runs
-  once per frame. (A real split screen would run every Draw event twice per frame: about 400 of Chapter 5's 979
-  Draw events change variables and some call `random()`.)
+  would keep the own position. The restore and its defensive call both run in obj_time's events, so drawing code that
+  can deactivate obj_time, destroy it or turn it into another object keeps the own camera off as well (below):
+  neither would run, and the view would keep the own position into the next step. A camera that follows an instance
+  (the game sets one with `camera_set_view_target` in its dash and platforming sections) is moved by the engine
+  itself, maybe after Pre-Draw, so the own view stays shared while one is set. So it does while the own character is
+  hidden: in climbing sections the mod hides the party members and gives the players other objects to steer. There is
+  still one view, so every Draw event runs once per frame. (A real split screen would run every Draw event twice per
+  frame: about 400 of Chapter 5's 979 Draw events change variables and some call `random()`.)
 
   **The risk** is the drawing code itself: every Draw Begin, Draw and Draw End event, the other objects' Pre-Draw and
   Post-Draw events, and the user events and scripts they run read the own view, and some of them store what they
@@ -605,15 +607,20 @@ even its own player. There are three answers, and each can be turned on or off:
   up, and so does an event that `event_perform()` runs where the type is not written out, or that
   `event_perform_object()` runs. A run of obj_time's Pre-Draw or Post-Draw
   (`with (obj_time) event_perform(ev_draw, ev_draw_post)`) lists the object as well: the patcher's calls there would
-  move the view to the own camera or back in the middle of drawing, or keep the own view after the restore. A script
-  that answers under a camera condition ("is this on screen?") counts as a camera read, one that returns what a
-  state-changing call gives (`return instance_create(...)`) counts as changing state, a with-block over a camera
-  expression counts as a camera condition, and collision events count as logic. A script that returns a value
-  computed from a variable that drawing code set from the camera carries that value to its caller. What a script does
-  is summed up for its callers and read again until nothing is added, however long the chain of scripts that call
-  each other. A target chosen by the camera (an index such as `global.slot[floor(camerax())]`, or an instance found
-  at the camera position) counts even when the value written is a constant, and a write through an accessor
-  (`m[? key]`) goes into a data structure, also through a local variable.
+  move the view to the own camera or back in the middle of drawing, or keep the own view after the restore. So does
+  code that can deactivate obj_time (`instance_deactivate_object()` of it, of an ancestor of it or of an instance the
+  analysis can't name, `instance_deactivate_all()`, `instance_deactivate_region()` and `instance_deactivate_layer()`,
+  but not `instance_deactivate_all(true)` that obj_time runs itself, which keeps it running), destroy it or turn it
+  into another object: its Post-Draw and Begin Step, which put the shared camera back, would not run. In Chapter 5
+  only the game-over screen of the minigames does that (`instance_deactivate_layer()` in its Draw event), and it is
+  on the list anyway. A script that answers under a camera condition ("is this on screen?") counts as a camera read,
+  one that returns what a state-changing call gives (`return instance_create(...)`) counts as changing state, a
+  with-block over a camera expression counts as a camera condition, and collision events count as logic. A script
+  that returns a value computed from a variable that drawing code set from the camera carries that value to its
+  caller. What a script does is summed up for its callers and read again until nothing is added, however long the
+  chain of scripts that call each other. A target chosen by the camera (an index such as
+  `global.slot[floor(camerax())]`, or an instance found at the camera position) counts even when the value written is
+  a constant, and a write through an accessor (`m[? key]`) goes into a data structure, also through a local variable.
   - a value stored straight from a camera read into a global, a data structure, or a variable that some logic
     reads (the object's own events outside drawing, its parents' and children's, the scripts they call, or any
     `obj.var`), is computed from the shared camera: the line's right-hand side becomes
