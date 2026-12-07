@@ -603,24 +603,26 @@ even its own player. There are three answers, and each can be turned on or off:
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
   holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
   followed. A user event run on, or the destruction or creation of, an instance the analysis can't name (a variable,
-  `other`, an object number the decompiler left as a number) lists the object too, since its events can't be looked
-  up, and so does an event that `event_perform()` runs where the type is not written out, or that
-  `event_perform_object()` runs. A run of obj_time's Pre-Draw or Post-Draw
-  (`with (obj_time) event_perform(ev_draw, ev_draw_post)`) lists the object as well: the patcher's calls there would
-  move the view to the own camera or back in the middle of drawing, or keep the own view after the restore. So does
-  code that can deactivate obj_time (`instance_deactivate_object()` of it, of an ancestor of it or of an instance the
-  analysis can't name, `instance_deactivate_all()`, `instance_deactivate_region()` and `instance_deactivate_layer()`,
-  but not `instance_deactivate_all(true)` that obj_time runs itself, which keeps it running), destroy it or turn it
-  into another object: its Post-Draw and Begin Step, which put the shared camera back, would not run. In Chapter 5
-  only the game-over screen of the minigames does that (`instance_deactivate_layer()` in its Draw event), and it is
-  on the list anyway. A script that answers under a camera condition ("is this on screen?") counts as a camera read,
-  one that returns what a state-changing call gives (`return instance_create(...)`) counts as changing state, a
-  with-block over a camera expression counts as a camera condition, and collision events count as logic. A script
-  that returns a value computed from a variable that drawing code set from the camera carries that value to its
-  caller. What a script does is summed up for its callers and read again until nothing is added, however long the
-  chain of scripts that call each other. A target chosen by the camera (an index such as
-  `global.slot[floor(camerax())]`, or an instance found at the camera position) counts even when the value written is
-  a constant, and a write through an accessor (`m[? key]`) goes into a data structure, also through a local variable.
+  also one whose name starts with `obj_` where the game's code binds that name as a variable, as in
+  `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an
+  object number the decompiler left as a number) lists the object too, since its events can't be looked up, and so
+  does an event that `event_perform()` runs where the type is not written out, or that `event_perform_object()` runs.
+  A run of obj_time's Pre-Draw or Post-Draw (`with (obj_time) event_perform(ev_draw, ev_draw_post)`) lists the object
+  as well: the patcher's calls there would move the view to the own camera or back in the middle of drawing, or keep
+  the own view after the restore. So does code that can deactivate obj_time (`instance_deactivate_object()` of it, of
+  an ancestor of it or of an instance the analysis can't name, `instance_deactivate_all()`,
+  `instance_deactivate_region()` and `instance_deactivate_layer()`, but not `instance_deactivate_all(true)` that
+  obj_time runs itself, which keeps it running), destroy it or turn it into another object: its Post-Draw and Begin
+  Step, which put the shared camera back, would not run. In Chapter 5 only the game-over screen of the minigames does
+  that (`instance_deactivate_layer()` in its Draw event), and it is on the list anyway. A script that answers under a
+  camera condition ("is this on screen?") counts as a camera read, one that returns what a state-changing call gives
+  (`return instance_create(...)`) counts as changing state, a with-block over a camera expression counts as a camera
+  condition, and collision events count as logic. A script that returns a value computed from a variable that drawing
+  code set from the camera carries that value to its caller. What a script does is summed up for its callers and read
+  again until nothing is added, however long the chain of scripts that call each other. A target chosen by the camera
+  (an index such as `global.slot[floor(camerax())]`, or an instance found at the camera position) counts even when
+  the value written is a constant, and a write through an accessor (`m[? key]`) goes into a data structure, also
+  through a local variable.
   - a value stored straight from a camera read into a global, a data structure, or a variable that some logic
     reads (the object's own events outside drawing, its parents' and children's, the scripts they call, or any
     `obj.var`), is computed from the shared camera: the line's right-hand side becomes
@@ -640,29 +642,30 @@ even its own player. There are three answers, and each can be turned on or off:
     (`variable_global_set("menuno", 1)`, the setters on `global`; one that doesn't name the global with a string
     counts for all three). That includes the events, scripts and methods drawing code runs, repeated until nothing
     more is found, however many rounds that takes;
-  - everything else (positions, new instances, random numbers, camera moves, also giving the view another camera,
-    stores inside `with` blocks, values that went through local variables or scripts first, targets chosen by the
-    camera, state changed under a camera condition) puts the object on a list, and while one of those objects exists
-    the own camera stays on the shared view (`dro_cam_unsafe()`, generated per build). If the analysis itself fails,
-    the build still works and the own camera never moves; that depends only on the decompiled code, so every build of
-    the same files falls back alike. If the object parents that `export_code.csx` writes for it can't be written or
-    read, the build stops: a `data.win` built without them would differ from the other players' builds of the same
-    files, and the handshake refuses a different `data.win`. An empty file is not an error: `export_code.csx` writes
-    it whole or not at all, so it means that no object has a parent, and the build output says so.
+  - everything else (positions, new instances, random numbers, camera moves, also giving the view another camera
+    (`view_camera[...] = cam` with any index), stores inside `with` blocks, values that went through local variables
+    or scripts first, targets chosen by the camera, state changed under a camera condition) puts the object on a
+    list, and while one of those objects exists the own camera stays on the shared view (`dro_cam_unsafe()`,
+    generated per build). If the analysis itself fails, the build still works and the own camera never moves; that
+    depends only on the decompiled code, so every build of the same files falls back alike. If the object parents
+    that `export_code.csx` writes for it can't be written or read, the build stops: a `data.win` built without them
+    would differ from the other players' builds of the same files, and the handshake refuses a different `data.win`.
+    An empty file is not an error: `export_code.csx` writes it whole or not at all, so it means that no object has a
+    parent, and the build output says so.
 
   For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127 objects
   that keep the own camera off. An object whose drawing code creates one of those, or activates one
-  (`instance_activate_object()` of it or of a parent, `instance_activate_all()`), is listed too, since the list is
-  checked once per frame, in Pre-Draw, where a deactivated instance doesn't count. In 55 of the 152 Dark World rooms
-  (14 of the 36 garden rooms) no such object is placed or created at room start; many others hold one from the start,
-  for example the culling manager that every culled object creates. One created later (a talk bubble, say) turns the
-  own camera off while it exists. The analysis reads the decompiler's output line by line and is deliberately
-  cautious, but it is an analysis, not a proof: a desync shows in the status line, and `tools/diff_state.py` names
-  the object. The price of the fixed lines is visual: where drawing code also uses such a value, players 2 and 3 with
-  the own view moved see that part where the shared view would show it: the party's HP panel that stays up after an
-  overworld hit (in a room with overworld bullets such as the scissor flowers it can stay until the menu is opened),
-  the Dark World menu panels sliding out for 2 to 3 frames after the menu closes, and a textbox frame left for a few
-  frames after a dialogue.
+  (`instance_activate_object()` of it, of a parent or of an instance the analysis can't name,
+  `instance_activate_all()`), is listed too, since the list is checked once per frame, in Pre-Draw, where a
+  deactivated instance doesn't count. In 55 of the 152 Dark World rooms (14 of the 36 garden rooms) no such object is
+  placed or created at room start; many others hold one from the start, for example the culling manager that every
+  culled object creates. One created later (a talk bubble, say) turns the own camera off while it exists. The
+  analysis reads the decompiler's output line by line and is deliberately cautious, but it is an analysis, not a
+  proof: a desync shows in the status line, and `tools/diff_state.py` names the object. The price of the fixed lines
+  is visual: where drawing code also uses such a value, players 2 and 3 with the own view moved see that part where
+  the shared view would show it: the party's HP panel that stays up after an overworld hit (in a room with overworld
+  bullets such as the scissor flowers it can stay until the menu is opened), the Dark World menu panels sliding out
+  for 2 to 3 frames after the menu closes, and a textbox frame left for a few frames after a dialogue.
 
 ## Virtual audio clock
 

@@ -34,22 +34,23 @@ over several lines: with_scan), and one called in the parentheses, as in with (s
 runs the with. What runs for the instances of an object runs for its children's too, each in its own version of the
 event. The object of a new instance is read from its argument (create_targets), also through scripts that pass their
 own parameter on (a chain of them to its end), which are resolved where they are called (unless the script sets that
-parameter itself). An instance the analysis can't name (a variable, other) could be any object, so its events can't
-be looked up: that puts the object on the list, and so does an event that the analysis can't name. So does code that
-can deactivate obj_time (instance_deactivate_object() of it, of an ancestor or of an instance it can't name,
-instance_deactivate_all() and the region and layer ones, but not instance_deactivate_all(true) that obj_time runs
-itself: stopped_objects), destroy it or turn it into another object: obj_time's Post-Draw puts the shared camera
-back, and its Begin Step does where that didn't run, and neither runs then. A name read as receiver.name counts only
-where the receiver can be the object (its family, other, a variable or an array element). A script that returns a
-value computed from such a variable carries it to its caller (scripts run in the caller's scope); a method (a
-function kept in a variable) that mentions it counts as one that does. A script that returns what a state-changing
-call gives (return instance_create(...)) changes state, and a camera value in the arguments of a call that changes
-state counts also where the script stores something of its own (Body.calls). What the scripts do is read again until
-nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines (direct_calls), and
-a call whose arguments go on over several lines is read whole, where it starts (statement, joined_statements: also
-the camera in its arguments). The default values of a function's parameters are the first lines of its body, where a
-call that leaves one out runs them (function_lines), with their strings: variable_global_set("menuno", 1) there sets
-a menu value (signature_defaults).
+parameter itself). An instance the analysis can't name (a variable, also one whose name starts with obj_ where the
+game's code binds that name as a variable, which holds whatever was put into it and not that object: is_object();
+other) could be any object, so its events can't be looked up: that puts the object on the list, and so does an event
+that the analysis can't name. So does code that can deactivate obj_time (instance_deactivate_object() of it, of an
+ancestor or of an instance it can't name, instance_deactivate_all() and the region and layer ones, but not
+instance_deactivate_all(true) that obj_time runs itself: stopped_objects), destroy it or turn it into another object:
+obj_time's Post-Draw puts the shared camera back, and its Begin Step does where that didn't run, and neither runs
+then. A name read as receiver.name counts only where the receiver can be the object (its family, other, a variable or
+an array element). A script that returns a value computed from such a variable carries it to its caller (scripts run
+in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that does. A script
+that returns what a state-changing call gives (return instance_create(...)) changes state, and a camera value in the
+arguments of a call that changes state counts also where the script stores something of its own (Body.calls). What
+the scripts do is read again until nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on
+the same lines (direct_calls), and a call whose arguments go on over several lines is read whole, where it starts
+(statement, joined_statements: also the camera in its arguments). The default values of a function's parameters are
+the first lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
+variable_global_set("menuno", 1) there sets a menu value (signature_defaults).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
 function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g
@@ -101,12 +102,15 @@ CAM_READ = re.compile(
 )
 # a camera moved, or the view given another camera (or one destroyed): the restore in Post-Draw puts back only the
 # camera that Pre-Draw moved, and only while the view still shows it, so a camera switched away from while the own
-# view is on would keep the own position, and the game could switch back to it later
+# view is on would keep the own position, and the game could switch back to it later. view_camera[i] = c is read by
+# cam_write(), which matches the brackets of the index: one can hold brackets of its own (view_camera[views[0]] = c)
 CAM_WRITE = re.compile(
     r"\bcamera_set_view_pos\s*\(|\bcamera_set_view_target\s*\(|\bcamera_destroy\s*\("
     r"|\b__view_set\s*\(\s*e__VW\.(?:XView|YView|Object|Camera)\b"
-    r"|\bview_set_camera\s*\(|\bview_camera\s*\[[^\]]*\]\s*=(?!=)"
+    r"|\bview_set_camera\s*\("
 )
+VIEW_CAMERA = re.compile(r"\bview_camera\s*\[")
+ASSIGNED = re.compile(r"\s*=(?!=)")
 BUILTIN_EFFECTS = [
     ("create", r"instance_create\w*|instance_copy|instance_change"),
     ("destroy", r"instance_destroy"),
@@ -127,6 +131,18 @@ POSITION = {"x", "y", "xstart", "ystart", "xprevious", "yprevious", "hspeed", "v
             "alarm", "timeline_index", "timeline_position", "timeline_running", "path_index", "path_speed"}
 ASSIGN_OPS = ("??=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "=")
 NAME = re.compile(r"[A-Za-z_]\w*")
+# an object's name, unless the game's code binds it as a variable (is_object())
+OBJ_NAME = re.compile(r"obj_\w+")
+# what makes such a name a variable of the game's code (bound_names()): an assignment to it (with var or static in
+# front too, to an element of it, with an operator, ++ or --), a catch variable, a struct's member, a set by its name
+# (variable_instance_set() and the like, struct[$ "name"] = ...), and a function's parameter (after BIND_FUNCTION)
+BIND = re.compile(r"(?<!\w)(obj_\w+)(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\s*(?:\?\?|[-+*/%|&^])?=(?!=)"
+                  r"|(?<!\w)(obj_\w+)[ \t]*(?:\+\+|--)|(?:\+\+|--)[ \t]*(obj_\w+)\b"
+                  r"|\bcatch\s*\(\s*(obj_\w+)|[{,]\s*(obj_\w+)\s*:")
+BIND_BY_NAME = re.compile(r"\bvariable_global_set\s*\(\s*@?\"(obj_\w+)\""
+                          r"|\b(?:variable_instance_set|variable_struct_set|struct_set)\s*\([^,()]*,"
+                          r"\s*@?\"(obj_\w+)\"|\[\s*\$\s*@?\"(obj_\w+)\"\s*\]\s*=(?!=)")
+BIND_FUNCTION = re.compile(r"\bfunction\b[^(\n]*\(")
 VAR_KW = re.compile(r"var\s+")
 # an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
 ACCESSOR = re.compile(r"\[\s*[?|#@$]")
@@ -176,6 +192,8 @@ STRING = re.compile(r"@?\"([^\"\\]*)\"|'([^'\\]*)'")
 LAST_CREATES = {}
 LAST_ACTIVATES = {}
 LAST_PARENTS = {}
+# the names with obj_ in front that the game's code binds as variables (bound_names(), filled by analyze())
+BOUND = set()
 SAFE_OPEN = "dro_cam_o(dro_cam_s() ? ("
 SAFE_CLOSE = ") : 0)"
 
@@ -199,6 +217,21 @@ def call_args(expr, upto=None):
             i += 1
         out.append((m.group(1), expr[start:i]))
     return out
+
+
+def cam_write(s):
+    """Whether the line moves a camera or gives the view another camera (CAM_WRITE), also through view_camera[i] = c
+    with any index: the brackets are matched, so an index that holds brackets of its own counts too."""
+    if CAM_WRITE.search(s):
+        return True
+    for m in VIEW_CAMERA.finditer(s):
+        depth, k = 1, m.end()
+        while k < len(s) and depth:
+            depth += (s[k] == "[") - (s[k] == "]")
+            k += 1
+        if depth == 0 and ASSIGNED.match(s, k):
+            return True
+    return False
 
 
 def call_keys(expr):
@@ -669,7 +702,7 @@ class Body:
             keys = call_keys(s)
             if CAM_READ.search(s) or any(self.fn(k, "reads") for _, k in keys):
                 self.reads = True
-            if CAM_WRITE.search(s) or any(self.fn(k, "writes") for _, k in keys):
+            if cam_write(s) or any(self.fn(k, "writes") for _, k in keys):
                 self.writes = True
                 via = next((c for c, k in keys if self.fn(k, "writes")), "")
                 # following variables (var_escapes), a camera move counts where it uses one or runs under a
@@ -924,6 +957,8 @@ def analyze(texts, parents=None):
         children[p].add(c)
     DRAW_SETS["interact"] = set()
     DRAW_SETS["menuno"] = DRAW_SETS["fighting"] = False
+    BOUND.clear()
+    BOUND.update(bound_names(texts))
     # script_execute(scr_x, a) reads as scr_x(a) from here on (the line numbers stay; the patcher changes the code it
     # was given, not this copy)
     texts = {e: direct_calls(t) for e, t in texts.items()}
@@ -1555,7 +1590,7 @@ def method_binding(arg, lhs, own, made):
         return made
     if not own and b in (".".join(lhs[:-1]), ".".join(lhs[:-1]) + ".id"):
         return VAR
-    return b if re.fullmatch(r"obj_\w+", b) else "?"
+    return b if is_object(b) else "?"
 
 
 def function_defs(texts, scripts):
@@ -1587,7 +1622,7 @@ def function_defs(texts, scripts):
     def instance(bound, lhs, own, here):
         # the instance a function bound to `bound` (VAR, an object, "?") runs for, as `here` names instances
         if bound == VAR:
-            return here if own else (lhs[0] if len(lhs) == 2 and re.fullmatch(r"obj_\w+", lhs[0]) else None)
+            return here if own else (lhs[0] if len(lhs) == 2 and is_object(lhs[0]) else None)
         return None if bound == "?" else bound
 
     def walk(entry, lines, base):
@@ -1629,7 +1664,7 @@ def function_defs(texts, scripts):
                 walk(entry, body, instance(bound, lhs, own, here))
             if lhs is None or (len(lhs) == 1 and PARAM.fullmatch(lhs[0])):
                 continue
-            owner = here if own else (lhs[0] if len(lhs) == 2 and re.fullmatch(r"obj_\w+", lhs[0]) else None)
+            owner = here if own else (lhs[0] if len(lhs) == 2 and is_object(lhs[0]) else None)
             if d:
                 found[lhs[-1]].append((owner, "body", ([strip_strings(x) for x in body], bound)))
                 continue
@@ -1645,7 +1680,7 @@ def function_defs(texts, scripts):
             r = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)", value)
             if r and not (r.group(1) is None and PARAM.fullmatch(r.group(2))):
                 via = r.group(1)
-                holder = made if via in (None, "self") else (via if re.fullmatch(r"obj_\w+", via) else "?")
+                holder = made if via in (None, "self") else (via if is_object(via) else "?")
                 found[lhs[-1]].append((owner, "ref", (r.group(2), holder, bound, via is not None)))
     for entry, text in texts.items():
         m = OBJ_EVENT.match(entry)
@@ -1718,7 +1753,7 @@ def calls_of(s, cur):
             continue
         p = re.search(r"(?<![.\w])([A-Za-z_]\w*)\.$", before)
         word = p.group(1) if p else ""
-        out.append((m.group(1), cur if word == "self" else (word if re.fullmatch(r"obj_\w+", word) else "?"), True))
+        out.append((m.group(1), cur if word == "self" else (word if is_object(word) else "?"), True))
     return out
 
 
@@ -1753,7 +1788,7 @@ def local_binding(arg, cur):
     b = re.sub(r"\s+", "", unwrap(arg))
     if b in ("self", "id", "undefined"):
         return cur
-    return b if re.fullmatch(r"obj_\w+", b) else "?"
+    return b if is_object(b) else "?"
 
 
 def local_functions(lines, recv=None):
@@ -1804,7 +1839,7 @@ def local_functions(lines, recv=None):
         r = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)", value)
         if r and not (r.group(1) is None and PARAM.fullmatch(r.group(2))):
             via = r.group(1)
-            holder = cur if via in (None, "self") else (via if re.fullmatch(r"obj_\w+", via) else "?")
+            holder = cur if via in (None, "self") else (via if is_object(via) else "?")
             defs[(scope[i], name)].append(("ref", r.group(2), holder, bound, via is None))
     return scope, declared, defs
 
@@ -1992,11 +2027,40 @@ def events_run(pairs):
     return out
 
 
+def bound_names(texts):
+    """The names with obj_ in front that the game's code binds as variables (BIND, BIND_BY_NAME, and the parameters
+    of its functions, anonymous ones too), anywhere in it: one object's code can set a variable that another's reads
+    (other.obj_x = ..., then obj_x in the code of that instance), so a name bound anywhere counts everywhere."""
+    out = set()
+    for text in texts.values():
+        code = strip_strings(text)
+        out.update(n for m in BIND.finditer(code) for n in m.groups() if n)
+        if '"obj_' in text:
+            out.update(n for m in BIND_BY_NAME.finditer(strip_comments(text)) for n in m.groups() if n)
+        for m in BIND_FUNCTION.finditer(code):
+            depth, k = 1, m.end()
+            while k < len(code) and depth:
+                depth += (code[k] == "(") - (code[k] == ")")
+                k += 1
+            for part in split_top(code[m.end():k - 1]):
+                p = re.match(r"\s*(obj_\w+)", part)
+                if p:
+                    out.add(p.group(1))
+    return out
+
+
+def is_object(name):
+    """Whether `name` names an object: obj_ and the rest, and not a name that the game's code binds as a variable
+    (BOUND), which holds what was put into it (an instance, another object, a number), not that object."""
+    return bool(OBJ_NAME.fullmatch(name)) and name not in BOUND
+
+
 def instance_target(expr):
     """What with (...) or instance_destroy(...) applies to: an object name, None for the instance itself (self, id)
-    and "?" for an instance the code can't name (a variable, other, an expression)."""
+    and "?" for an instance the code can't name (a variable, also one with obj_ in front that the code binds itself:
+    is_object(); other, an expression)."""
     e = unwrap(expr)
-    if re.fullmatch(r"obj_\w+", e):
+    if is_object(e):
         return e
     return None if e in ("self", "id", "") else "?"
 
@@ -2099,7 +2163,7 @@ def create_targets(text, params=(), wrappers=None):
         lhs = re.sub(r"\s+", "", a.group("lhs")) if a else None
         if lhs in pindex:
             v = re.sub(r"\s+", "", unwrap(a.group("rhs")))
-            sets[pindex[lhs]].add(v if a.group("op") == "=" and re.fullmatch(r"obj_\w+", v) else "?")
+            sets[pindex[lhs]].add(v if a.group("op") == "=" and is_object(v) else "?")
         if "++" in s or "--" in s:
             for x, y in re.findall(r"(?:\+\+|--)([A-Za-z_]\w*(?:\[\d+\])?)|([A-Za-z_]\w*(?:\[\d+\])?)(?:\+\+|--)",
                                    re.sub(r"\s+", "", s)):
@@ -2117,7 +2181,7 @@ def create_targets(text, params=(), wrappers=None):
         parts = split_top(args)
         for k in sorted(positions):
             a = re.sub(r"\s+", "", unwrap(parts[k])) if k < len(parts) else ""
-            if re.fullmatch(r"obj_\w+", a):
+            if is_object(a):
                 out.add(a)
             elif a in pindex:
                 i = pindex[a]

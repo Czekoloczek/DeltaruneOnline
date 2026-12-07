@@ -889,6 +889,43 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules({"gml_Object_obj_time_Draw_76": draw})
             self.assertEqual("obj_time" in unsafe, listed, draw)
 
+    def test_an_obj_name_that_the_code_binds_as_a_variable_names_no_object(self):
+        # a name with obj_ in front that the game's code binds itself (a local alias, an instance variable that other
+        # code or a set by its name gives a value, a parameter, a struct's member) holds what was put into it, not
+        # that object: what drawing code does through it counts as for an instance the analysis can't name
+        more = {"gml_Object_obj_zoom_Draw_0": "view_camera[0] = cam_zoom;",
+                "gml_Object_obj_sun_Other_10": "x = camerax() + 320;",
+                "gml_Object_obj_spawn_Create_0": "x = camerax();",
+                "gml_Object_obj_b_Create_0": "other.obj_held = obj_spawn;\ndata = {obj_member: 0};\n"
+                                             "variable_instance_set(id, \"obj_named\", 0);",
+                "gml_GlobalScript_scr_wake":
+                "function scr_wake(obj_which)\n{\n    instance_activate_object(obj_which);\n}"}
+        for draw, listed in (("var obj_t = obj_zoom;\ninstance_activate_object(obj_t);", True),
+                             ("instance_activate_object(obj_held);", True),
+                             ("instance_activate_object(obj_named);", True),
+                             ("instance_activate_object(obj_member);", True), ("scr_wake(obj_lamp);", True),
+                             ("var obj_t = obj_time;\ninstance_deactivate_object(obj_t);", True),
+                             ("var obj_t = obj_time;\ninstance_destroy(obj_t);", True),
+                             ("var obj_t = obj_sun;\nwith (obj_t)\n{\n    event_user(0);\n}", True),
+                             ("var obj_t = obj_spawn;\ninstance_create(0, 0, obj_t);", True),
+                             ("instance_activate_object(obj_lamp);", False),
+                             ("instance_deactivate_object(obj_lamp);", False),
+                             ("instance_destroy(obj_lamp);", False), ("instance_create(0, 0, obj_lamp);", False),
+                             ("with (obj_lamp)\n{\n    event_user(0);\n}", False)):
+            _, _, unsafe = self.rules(dict(more, gml_Object_obj_a_Draw_0=draw))
+            self.assertEqual("obj_a" in unsafe, listed, draw)
+
+    def test_a_view_camera_index_with_brackets_of_its_own_counts(self):
+        # the index of view_camera[...] can hold brackets of its own (an element of an array): giving the view
+        # another camera that way counts all the same, and reading it still doesn't
+        for line, listed in (("view_camera[views[0]] = cam_zoom;", True),
+                             ("view_camera[views[k[0]]] = cam_zoom;", True),
+                             ("view_camera [views[0]] = cam_zoom;", True),
+                             ("var c = view_camera[views[0]];\ndraw_text(0, 0, c);", False),
+                             ("if (view_camera[views[0]] == cam_zoom)\n{\n    draw_self();\n}", False)):
+            _, _, unsafe = self.rules({"gml_Object_obj_zoom_Draw_0": line})
+            self.assertEqual("obj_zoom" in unsafe, listed, line)
+
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",
