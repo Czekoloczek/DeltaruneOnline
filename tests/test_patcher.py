@@ -926,6 +926,32 @@ class CameraRules(unittest.TestCase):
             _, _, unsafe = self.rules({"gml_Object_obj_zoom_Draw_0": line})
             self.assertEqual("obj_zoom" in unsafe, listed, line)
 
+    def test_a_set_by_name_binds_the_name_whatever_the_receiver_holds(self):
+        # the receiver of variable_instance_set() and the like can hold calls, commas and strings of its own, and the
+        # call can go on over lines: the name after it binds all the same, as does struct[$ "name"] with an operator,
+        # ++ or --. A name that is not the setter's name argument (a value, a getter's, one in a string or a comment)
+        # binds nothing.
+        for text, bound in (('variable_instance_set(instance_find(obj_owner, 0), "obj_target", victim);', True),
+                            ('variable_struct_set(grid[0, 1], "obj_target", 0);', True),
+                            ('struct_set(get_struct("a,b)"), "obj_target", 0);', True),
+                            ('variable_instance_set(\n    instance_find(obj_owner, 0),\n'
+                             '    "obj_target",\n    0\n);', True),
+                            ('variable_instance_set(id, @"obj_target", 0);', True),
+                            ('variable_global_set("obj_target", 0);', True), ('data[$ "obj_target"] = 0;', True),
+                            ('data[$ "obj_target"] ??= 0;', True), ('data[$ "obj_target"]++;', True),
+                            ('variable_instance_get(instance_find(obj_owner, 0), "obj_target");', False),
+                            ('variable_instance_set(instance_find(obj_owner, 0), name, "obj_target");', False),
+                            ("show_debug_message(@'variable_instance_set(id, \"obj_target\", 0)');", False),
+                            ('// variable_instance_set(id, "obj_target", 0)', False),
+                            ('if (data[$ "obj_target"] == 0)\n{\n    x = 1;\n}', False)):
+            self.assertEqual("obj_target" in dp.camera_scan.bound_names({"gml_Object_obj_b_Create_0": text}), bound,
+                             text)
+        # so drawing code that destroys the instance stored that way destroys one the analysis can't name
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_b_Create_0": 'variable_instance_set(instance_find(obj_owner, 0), "obj_target", victim);',
+            "gml_Object_obj_a_Draw_0": "instance_destroy(obj_target);"})
+        self.assertIn("obj_a", unsafe)
+
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_layers_Draw_0": "with (obj_sun)\n{\n    event_user(0);\n}",

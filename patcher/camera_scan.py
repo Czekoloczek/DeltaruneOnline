@@ -135,13 +135,16 @@ NAME = re.compile(r"[A-Za-z_]\w*")
 OBJ_NAME = re.compile(r"obj_\w+")
 # what makes such a name a variable of the game's code (bound_names()): an assignment to it (with var or static in
 # front too, to an element of it, with an operator, ++ or --), a catch variable, a struct's member, a set by its name
-# (variable_instance_set() and the like, struct[$ "name"] = ...), and a function's parameter (after BIND_FUNCTION)
+# (SET_BY_NAME, BIND_BY_KEY), and a function's parameter (after BIND_FUNCTION)
 BIND = re.compile(r"(?<!\w)(obj_\w+)(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\s*(?:\?\?|[-+*/%|&^])?=(?!=)"
                   r"|(?<!\w)(obj_\w+)[ \t]*(?:\+\+|--)|(?:\+\+|--)[ \t]*(obj_\w+)\b"
                   r"|\bcatch\s*\(\s*(obj_\w+)|[{,]\s*(obj_\w+)\s*:")
-BIND_BY_NAME = re.compile(r"\bvariable_global_set\s*\(\s*@?\"(obj_\w+)\""
-                          r"|\b(?:variable_instance_set|variable_struct_set|struct_set)\s*\([^,()]*,"
-                          r"\s*@?\"(obj_\w+)\"|\[\s*\$\s*@?\"(obj_\w+)\"\s*\]\s*=(?!=)")
+# a setter that takes the variable's name: the first argument of variable_global_set(), the one after the receiver
+# for the others. bound_names() reads the arguments with argument_spans(), so a receiver can hold calls and commas of
+# its own (variable_instance_set(instance_find(obj_a, 0), "name", ...)).
+SET_BY_NAME = re.compile(r"\b(variable_global_set|variable_instance_set|variable_struct_set|struct_set)\s*\(")
+# struct[$ "name"] = ..., also with an operator, ++ or --
+BIND_BY_KEY = re.compile(r"\[\s*\$\s*@?\"(obj_\w+)\"\s*\](?:\s*(?:\?\?|[-+*/%|&^])?=(?!=)|[ \t]*(?:\+\+|--))")
 BIND_FUNCTION = re.compile(r"\bfunction\b[^(\n]*\(")
 VAR_KW = re.compile(r"var\s+")
 # an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
@@ -332,6 +335,19 @@ def close_paren(text, i):
     return len(text)
 
 
+def argument_spans(plain, start):
+    """The arguments of the call whose ( is at plain[start], split at its top-level commas (split_top()), and where
+    each one stands. `plain` has its strings blanked (strip_strings()), so a comma or a bracket inside a string
+    doesn't split anything, and the same span of the code with its strings kept gives a string argument as it is
+    written."""
+    end = close_paren(plain, start)
+    args, spans, pos = split_top(plain[start + 1:end]), [], start + 1
+    for a in args:
+        spans.append((pos, pos + len(a)))
+        pos += len(a) + 1
+    return args, spans
+
+
 def global_sets(line):
     """(name, value) for every global that this line sets through a function (GLOBAL_SETTER), as far as it is one of
     MENU_GLOBALS: the name is None where the line doesn't name the global with a string (it can be any of them), and
@@ -344,11 +360,7 @@ def global_sets(line):
             out.append((None, None))
             continue
         skip = 0 if m.group(0) == "variable_global_set" else 1
-        end = close_paren(plain, start)
-        args, spans, pos = split_top(plain[start + 1:end]), [], start + 1
-        for a in args:
-            spans.append((pos, pos + len(a)))
-            pos += len(a) + 1
+        args, spans = argument_spans(plain, start)
         value = args[skip + 1].strip() if len(args) > skip + 1 else None
         lit = STRING.fullmatch(line[spans[skip][0]:spans[skip][1]].strip()) if len(args) > skip else None
         if lit is None:
@@ -2028,15 +2040,24 @@ def events_run(pairs):
 
 
 def bound_names(texts):
-    """The names with obj_ in front that the game's code binds as variables (BIND, BIND_BY_NAME, and the parameters
-    of its functions, anonymous ones too), anywhere in it: one object's code can set a variable that another's reads
-    (other.obj_x = ..., then obj_x in the code of that instance), so a name bound anywhere counts everywhere."""
+    """The names with obj_ in front that the game's code binds as variables (BIND, SET_BY_NAME, BIND_BY_KEY, and the
+    parameters of its functions, anonymous ones too), anywhere in it: one object's code can set a variable that
+    another's reads (other.obj_x = ..., then obj_x in the code of that instance), so a name bound anywhere counts
+    everywhere."""
     out = set()
     for text in texts.values():
         code = strip_strings(text)
         out.update(n for m in BIND.finditer(code) for n in m.groups() if n)
         if '"obj_' in text:
-            out.update(n for m in BIND_BY_NAME.finditer(strip_comments(text)) for n in m.groups() if n)
+            kept = strip_comments(text)     # the strings kept, for the names
+            plain = strip_strings(kept)     # in the same places, the strings blanked, for the arguments
+            for m in SET_BY_NAME.finditer(plain):
+                skip = 0 if m.group(1) == "variable_global_set" else 1
+                args, spans = argument_spans(plain, m.end() - 1)
+                lit = STRING.fullmatch(kept[spans[skip][0]:spans[skip][1]].strip()) if len(args) > skip else None
+                if lit and lit.group(1) and OBJ_NAME.fullmatch(lit.group(1)):
+                    out.add(lit.group(1))
+            out.update(BIND_BY_KEY.findall(kept))
         for m in BIND_FUNCTION.finditer(code):
             depth, k = 1, m.end()
             while k < len(code) and depth:
