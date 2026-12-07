@@ -934,8 +934,8 @@ class CameraRules(unittest.TestCase):
         for text, bound in (('variable_instance_set(instance_find(obj_owner, 0), "obj_target", victim);', True),
                             ('variable_struct_set(grid[0, 1], "obj_target", 0);', True),
                             ('struct_set(get_struct("a,b)"), "obj_target", 0);', True),
-                            ('variable_instance_set(\n    instance_find(obj_owner, 0),\n'
-                             '    "obj_target",\n    0\n);', True),
+                            (('variable_instance_set(\n    instance_find(obj_owner, 0),\n'
+                              '    "obj_target",\n    0\n);'), True),
                             ('variable_instance_set(id, @"obj_target", 0);', True),
                             ('variable_global_set("obj_target", 0);', True), ('data[$ "obj_target"] = 0;', True),
                             ('data[$ "obj_target"] ??= 0;', True), ('data[$ "obj_target"]++;', True),
@@ -951,6 +951,19 @@ class CameraRules(unittest.TestCase):
             "gml_Object_obj_b_Create_0": 'variable_instance_set(instance_find(obj_owner, 0), "obj_target", victim);',
             "gml_Object_obj_a_Draw_0": "instance_destroy(obj_target);"})
         self.assertIn("obj_a", unsafe)
+
+    def test_a_set_by_name_written_inside_a_string_binds_nothing(self):
+        # text inside a string is no code: an accessor write or a setter call written there binds no name, so drawing
+        # code that names an object of that name still means the object
+        for text, bound in (("show_debug_message('data[$ \"obj_target\"]++;');", False),
+                            ("show_debug_message(@'data[$ \"obj_target\"] = 0;');", False),
+                            ("show_debug_message('variable_instance_set(id, \"obj_target\", 0)');", False),
+                            ('log = "a";\ndata[$ "obj_target"] = 0;', True)):
+            self.assertEqual("obj_target" in dp.camera_scan.bound_names({"gml_Object_obj_b_Create_0": text}), bound,
+                             text)
+        _, _, unsafe = self.rules({"gml_Object_obj_b_Create_0": "show_debug_message('data[$ \"obj_target\"]++;');",
+                                   "gml_Object_obj_a_Draw_0": "instance_destroy(obj_target);"})
+        self.assertNotIn("obj_a", unsafe)
 
     def test_user_event_run_through_a_with_block_is_the_target_s(self):
         _, _, unsafe = self.rules({

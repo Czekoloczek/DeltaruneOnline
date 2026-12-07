@@ -143,8 +143,9 @@ BIND = re.compile(r"(?<!\w)(obj_\w+)(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\s*(?:\
 # for the others. bound_names() reads the arguments with argument_spans(), so a receiver can hold calls and commas of
 # its own (variable_instance_set(instance_find(obj_a, 0), "name", ...)).
 SET_BY_NAME = re.compile(r"\b(variable_global_set|variable_instance_set|variable_struct_set|struct_set)\s*\(")
-# struct[$ "name"] = ..., also with an operator, ++ or --
-BIND_BY_KEY = re.compile(r"\[\s*\$\s*@?\"(obj_\w+)\"\s*\](?:\s*(?:\?\?|[-+*/%|&^])?=(?!=)|[ \t]*(?:\+\+|--))")
+# struct[$ "name"] = ..., also with an operator, ++ or --. bound_names() looks for it where the strings are blanked,
+# so the same text inside a string is no write, and reads the key (group 1) in the same place of the code as written.
+BIND_BY_KEY = re.compile(r"\[\s*\$\s*(@?\"[^\"\n]*\")\s*\](?:\s*(?:\?\?|[-+*/%|&^])?=(?!=)|[ \t]*(?:\+\+|--))")
 BIND_FUNCTION = re.compile(r"\bfunction\b[^(\n]*\(")
 VAR_KW = re.compile(r"var\s+")
 # an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
@@ -2039,25 +2040,32 @@ def events_run(pairs):
     return out
 
 
+def obj_literal(code, span):
+    """The name with obj_ in front that the string literal at `span` of `code` (with its strings) spells, or None."""
+    lit = STRING.fullmatch(code[span[0]:span[1]].strip())
+    return lit.group(1) if lit and lit.group(1) and OBJ_NAME.fullmatch(lit.group(1)) else None
+
+
 def bound_names(texts):
     """The names with obj_ in front that the game's code binds as variables (BIND, SET_BY_NAME, BIND_BY_KEY, and the
     parameters of its functions, anonymous ones too), anywhere in it: one object's code can set a variable that
     another's reads (other.obj_x = ..., then obj_x in the code of that instance), so a name bound anywhere counts
-    everywhere."""
+    everywhere. Text inside a string binds nothing: the calls and accessors are looked for where the strings are
+    blanked, and only the name they set is read from the code as written."""
     out = set()
     for text in texts.values():
         code = strip_strings(text)
         out.update(n for m in BIND.finditer(code) for n in m.groups() if n)
         if '"obj_' in text:
             kept = strip_comments(text)     # the strings kept, for the names
-            plain = strip_strings(kept)     # in the same places, the strings blanked, for the arguments
+            plain = strip_strings(kept)     # in the same places, the strings blanked, for the code around them
+            spans = [m.span(1) for m in BIND_BY_KEY.finditer(plain)]
             for m in SET_BY_NAME.finditer(plain):
+                args, arg_spans = argument_spans(plain, m.end() - 1)
                 skip = 0 if m.group(1) == "variable_global_set" else 1
-                args, spans = argument_spans(plain, m.end() - 1)
-                lit = STRING.fullmatch(kept[spans[skip][0]:spans[skip][1]].strip()) if len(args) > skip else None
-                if lit and lit.group(1) and OBJ_NAME.fullmatch(lit.group(1)):
-                    out.add(lit.group(1))
-            out.update(BIND_BY_KEY.findall(kept))
+                if len(args) > skip:
+                    spans.append(arg_spans[skip])
+            out.update(n for n in (obj_literal(kept, s) for s in spans) if n)
         for m in BIND_FUNCTION.finditer(code):
             depth, k = 1, m.end()
             while k < len(code) and depth:
