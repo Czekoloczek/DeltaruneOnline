@@ -21,6 +21,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import camera_scan  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MODULE = os.path.join(REPO, "gml", "scr_dronline.gml")
@@ -107,7 +110,11 @@ VAR_TOKEN_RX = re.compile(
 
 HOOK_STEP = "gml_Object_obj_time_Step_1"      # Begin Step: input arrays are computed here; skipped while waiting
 HOOK_END = "gml_Object_obj_time_Other_3"      # Game End
-HOOK_GUI = "gml_Object_obj_time_Draw_64"       # Draw GUI: status line
+HOOK_GUI = "gml_Object_obj_time_Draw_64"       # Draw GUI: status line, arrows to the other players
+# Own camera (camera=own, a draft): Pre-Draw moves the view to the local character for drawing, Post-Draw puts the
+# shared camera back before the next Step. Both calls go first, so an exit in the game's own code can't skip them.
+HOOK_PREDRAW = "gml_Object_obj_time_Draw_76"
+HOOK_POSTDRAW = "gml_Object_obj_time_Draw_77"
 DLL = os.path.join(REPO, "native", "build", "drnet.dll")
 
 # Own SOUL (see "own SOUL" in scr_dronline.gml): hits on a heart are decided by its owner while the
@@ -161,6 +168,16 @@ def heart_hooks(texts):
            "function dro_heart_hooked()\n{\n    return true;\n}\n\n"
            "function dro_heart_collide_p1(_dro_b)\n{\n" + fn.rstrip() + "\n}\n")
     return gen, note
+
+
+def camera_hooks(texts, parents):
+    """Puts the own-camera calls first in obj_time's Pre-Draw and Post-Draw; creates the events that obj_time lacks
+    (the importer adds an event for a new gml_Object_<object>_<event> entry). A created event replaces the one that
+    obj_time would inherit, so where obj_time has a parent (parents: object -> parent) it runs that one after the
+    call (event_inherited()), as the game did without the event."""
+    inherited = "event_inherited();\n" if "obj_time" in parents else ""
+    for name, call in ((HOOK_PREDRAW, "dronline_cam_begin();\n"), (HOOK_POSTDRAW, "dronline_cam_end();\n")):
+        texts[name] = call + texts.get(name, inherited)
 
 
 # Immortal SOUL (immortal= in dronline.ini, see "immortal SOUL" in scr_dronline.gml): a test aid. Chapter 5's damage
@@ -417,6 +434,13 @@ def export_check(out):
         sys.stderr.write("".join(l + "\n" for l in out.splitlines() if l.startswith("DECOMPILE_FAIL")))
         raise SystemExit(f"{m.group(2)} of {m.group(1)} code entries could not be decompiled: "
                          "a patched game would read its own keyboard there and go out of sync")
+    # the object parents decide what the own camera's analysis puts into data.win: a build without them would differ
+    # from the other players' builds of the same files, and the handshake refuses a different data.win
+    fails = [l[len("PARENTS_FAIL"):].strip() for l in out.splitlines() if l.startswith("PARENTS_FAIL")]
+    if fails:
+        raise SystemExit("UndertaleModTool could not write the object parents (%s): a data.win built without them "
+                         "would differ from the other players' builds of the same files, and the handshake would "
+                         "refuse it. Fix that and build again." % "; ".join(fails))
     return int(m.group(1))
 
 
@@ -524,21 +548,44 @@ def patch(a, work):
         srcs[name] = src
         texts[name] = new
         calls += n
+    # own camera: drawing code that would carry the own view into the game state reads the shared camera, or keeps
+    # the own camera off while its object exists (patcher/camera_scan.py)
+    try:
+        # strict: without the inheritance (export_code.csx writes it) the analysis would miss what parents and
+        # children read, and a build that leaves it out would differ from the other players' builds of the same
+        # files (the handshake refuses that), so a missing or unreadable file stops the build; an empty one is a game
+        # where no object has a parent
+        parents = camera_scan.read_parents(os.path.join(code_dir, "_object_parents.tsv"), strict=True)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise SystemExit("own camera: %s: %s. A data.win built without the object parents would differ from the "
+                         "other players' builds of the same files, and the handshake would refuse it, so the "
+                         "build stops." % (type(e).__name__, e))
+    try:
+        cam_gml, cam_note, _ = camera_scan.camera_rules(texts, parents)
+    except MemoryError:
+        raise   # this machine's limit, not the code's: another machine would build a different data.win
+    except Exception as e:  # depends only on the decompiled code, so every build of the same files falls back alike
+        cam_gml = camera_scan.UNSAFE_ALWAYS
+        cam_note = "analysis failed (%s: %s), so camera=own keeps the shared view everywhere" % (type(e).__name__, e)
+    if not parents:
+        cam_note += "; UndertaleModTool found no object with a parent"
     heart_gml, heart_note = heart_hooks(texts)
+    camera_hooks(texts, parents)
     immortal_gml, immortal_note = immortal_hooks(texts)
     soul_note = soul_alpha(texts)
     for name, new in texts.items():
-        if new != srcs[name]:
+        if new != srcs.get(name):
             open(os.path.join(imp_dir, name + ".gml"), "w", encoding="utf-8").write(new)
             files += 1
     end_src = open(os.path.join(code_dir, HOOK_END + ".gml"), encoding="utf-8").read() if HOOK_END in names else ""
     open(os.path.join(imp_dir, HOOK_END + ".gml"), "w", encoding="utf-8").write("dronline_shutdown();\n" + rewrite(end_src)[0])
-    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml
+    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml + cam_gml
     open(os.path.join(imp_dir, MODULE_NAME + ".gml"), "w", encoding="utf-8").write(module)
     print(f"    {calls} calls in {files} code entries, + obj_time hooks, + {MODULE_NAME}")
     print(f"    own SOUL hooks: {heart_note}")
     print(f"    immortal SOUL hooks: {immortal_note}")
     print(f"    other players' SOULs drawn faint: {soul_note}")
+    print(f"    own camera: {cam_note}")
 
     print("3/4 compiling")
     out = run_utmt(a.utmt, a.data, [os.path.join(HERE, "utmt", "add_extension.csx"), os.path.join(HERE, "utmt", "import_code.csx")],
