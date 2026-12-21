@@ -127,6 +127,14 @@ function dronline_init()
     global.dro_msg = "";
     global.dro_lagf = array_create(4, 0);
     global.dro_hit = array_create(4, 0);
+    global.dro_vid_state = 0;           // virtual video clock (dro_video_open): 0 closed, 2 playing, 3 paused
+    global.dro_vid_since = 0;           // the frame since when it plays
+    global.dro_vid_played = 0;          // frames played before that (pauses do not count)
+    global.dro_vid_len = 0;             // length in frames
+    global.dro_vid_opened = 0;          // the frame the game opened it in
+    global.dro_vid_owner = noone;       // the instance that opened it and gets its events
+    global.dro_vid_event = "";          // the event being sent to it (dronline_video_step)
+    global.dro_vid_shown = false;       // this PC's own player reported that the video started
     global.dro_px = 0;
     global.dro_py = 0;
     global.dro_swap = 0;
@@ -136,14 +144,6 @@ function dronline_init()
     global.dro_obj_bullet = asset_get_index("obj_collidebullet");
     global.dro_obj_solid = asset_get_index("obj_battlesolid");
     global.dro_obj_purple = asset_get_index("obj_purplecontrols");
-    global.dro_vid_state = 0;           // virtual video clock (dro_video_open): 0 closed, 2 playing, 3 paused
-    global.dro_vid_since = 0;           // the frame since when it plays
-    global.dro_vid_played = 0;          // frames played before that (pauses do not count)
-    global.dro_vid_len = 0;             // length in frames
-    global.dro_vid_opened = 0;          // the frame the game opened it in
-    global.dro_vid_owner = noone;       // the instance that opened it and gets its events
-    global.dro_vid_event = "";          // the event being sent to it (dronline_video_step)
-    global.dro_vid_shown = false;       // this PC's own player reported that the video started
     if (!global.dro_on)
         return;
     if (global.dro_mode == "host" || global.dro_mode == "client")
@@ -479,9 +479,9 @@ function dronline_step()
         }
     }
     dronline_apply_bits();
-    dronline_video_step();
     if (global.dro_net && (global.dro_frame % 300) == 0 && global.dro_frame > 0)
         drnet_log("frame " + string(global.dro_frame) + " room " + room_get_name(room) + " desync " + string(global.dro_desync) + " ping " + string(round(drnet_ping())) + " delay " + string(drnet_delay()) + " wait " + string_format(drnet_wait(), 1, 1));
+    dronline_video_step();
     // Game End closes the hash log, and DELTARUNE fires Game End when it restarts itself at chapter start. The
     // game goes on, but dronline_init runs only once per process, so the log is opened again here; otherwise
     // record and replay would both stop at the chapter start and compare_hashes.py would have little to check.
@@ -605,6 +605,7 @@ function dronline_draw()
         dronline_draw_waiting();
         return;
     }
+    dronline_draw_video_note();
     var txt = "ONLINE " + global.dro_mode;
     if (global.dro_net)
         txt += " | " + drnet_status();
@@ -623,7 +624,6 @@ function dronline_draw()
     draw_text(4, 4, txt);
     draw_set_alpha(1);
     draw_set_color(c_white);
-    dronline_draw_video_note();
 }
 
 // The waiting screen (dronline_wait), in the game's own fonts: "Waiting for the Other Player" and what this machine
@@ -1463,24 +1463,33 @@ function dro_video_ini_value()
     return 0;
 }
 
-// On a PC that can't show the video the screen would stay black until it is over: say why. Drawing only.
+// On a PC that can't show the video the screen would stay black until it is over: say why. Drawing only; the draw
+// settings it changes are put back.
 function dronline_draw_video_note()
 {
     if (global.dro_vid_state == 0 || global.dro_vid_shown || global.dro_frame - global.dro_vid_opened < 60)
         return;
-    var old_font = draw_get_font();
-    var old_ha = draw_get_halign();
     var gw = display_get_gui_width();
+    var gh = display_get_gui_height();
     var s = max(1, gw / 640);
     var small = asset_get_index("fnt_main");
+    var old_font = draw_get_font();
+    var old_col = draw_get_color();
+    var old_alpha = draw_get_alpha();
+    var old_ha = draw_get_halign();
+    var old_va = draw_get_valign();
     if (small >= 0 && font_exists(small))
         draw_set_font(small);
-    draw_set_halign(fa_center);
+    draw_set_alpha(1);
     draw_set_color(c_gray);
-    draw_text_ext_transformed(gw / 2, display_get_gui_height() - 60 * s, "This PC can't play the video. The game goes on when it is over.", -1, 600, s, s, 0);
+    draw_set_halign(fa_center);
+    draw_set_valign(fa_top);
+    draw_text_ext_transformed(gw / 2, gh - 60 * s, "This PC can't play the video. The game goes on when it is over.", -1, 600, s, s, 0);
     draw_set_font(old_font);
-    draw_set_color(c_white);
+    draw_set_color(old_col);
+    draw_set_alpha(old_alpha);
     draw_set_halign(old_ha);
+    draw_set_valign(old_va);
 }
 
 // ---- own SOUL: the local player sees and dodges with their heart without input delay ----
