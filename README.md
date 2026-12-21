@@ -39,7 +39,8 @@ Every player runs the game on their own PC, and the games stay in sync by exchan
    network input for remote players.
 2. **Transport**: a small native DLL (UDP, star topology through the host, automatic input delay from the ping).
 3. **Determinism**: shared random seed; game logic must not depend on audio playback state, the mouse or the
-   system clock. The virtual audio clock, the lockstep frame clock (`get_timer()`, plus `current_time` and
+   system clock. The virtual audio clock, the virtual video clock (the intro video ends for everybody in the same
+   frame, also on a PC that can't play it), the lockstep frame clock (`get_timer()`, plus `current_time` and
    `delta_time`) and deterministic mouse reads (off-screen cursor, no buttons online) are done.
    See [docs/DESIGN.md](docs/DESIGN.md).
 4. **Desync detection**: every N frames compare a hash of the game state (positions, RNG state, flags).
@@ -117,6 +118,7 @@ From a review of the Chapter 5 code (game patch 0.253 + Local Multiplayer v19):
 - random number calls in about 660 code files,
 - about 36 files that depend on audio state (for example the rhythm minigame),
 - about 52 files that read the system clock,
+- an intro video whose start and end come from each PC's own player (it does not play under Proton),
 - input is read directly in many places of both the game and the mod,
 - every chapter is a separate `data.win`, so changes have to be redone after game and mod updates.
 

@@ -402,6 +402,7 @@ shows exactly the frames of the input, also while the automatic delay grows and 
 | random calls | 2939 | 660 |
 | system clock | 94 | 52 |
 | audio state | 58 | 40 |
+| video | 13 | 3 |
 | fps / delta time | 19 | 11 |
 | window / display | 17 | 9 |
 | file reads | 20 | 11 |
@@ -410,8 +411,9 @@ shows exactly the frames of the input, also while the automatic delay grows and 
 Random calls are fine as long as every machine consumes the RNG in the same order with the same seed.
 Clock, audio and fps reads are the real risks; record/replay shows which ones matter in practice.
 
-**System clock.** Audio state already goes through the virtual audio clock, and the monotonic timers used in
-gameplay go through the lockstep frame clock online (and the real built-ins offline):
+**System clock.** Audio state already goes through the virtual audio clock, the video through the virtual video
+clock (both below), and the monotonic timers used in gameplay go through the lockstep frame clock online (and the
+real built-ins offline):
 
 - `get_timer()` (5 entries, including `obj_spin_petal`'s Draw which sets `x` and desynced the Chapter 5 garden on
   the first frame) → `dro_get_timer()`, returning `frames × 1000000 / 30` µs.
@@ -434,6 +436,7 @@ gameplay go through the lockstep frame clock online (and the real built-ins offl
 | system clock | 1 / 1 | 3 / 3 | 23 / 13 | 133 / 63 |
 | (clock outside Draw) | 1 | 3 | 7 | 34 |
 | audio state | 2 / 2 | 80 / 45 | 50 / 33 | 74 / 47 |
+| video | 0 / 0 | 0 / 0 | 9 / 3 | 0 / 0 |
 | fps / delta time | 2 / 2 | 3 / 3 | 14 / 7 | 21 / 13 |
 | window / display | 14 / 9 | 15 / 9 | 22 / 13 | 20 / 12 |
 | file reads | 10 / 8 | 15 / 12 | 26 / 19 | 19 / 14 |
@@ -512,5 +515,40 @@ lockstep frame counter: position = offset + frames since start / 30 × pitch, wi
 set-position and pitch tracked per sound instance. The real sound still plays normally. A sound that ends on its
 own is dropped from that table 10 s later (checked every 300 frames, the same on every machine), so the table
 does not grow with every text sound and step of a long session.
+
+`audio_sound_length` of a playing sound comes from that table too (`dro_audio_length()`): a sound that has ended is
+unknown to the audio device, and each machine's device ends it at its own time.
+
+## Virtual video clock
+
+Chapter 5 plays an intro video at the start of the Dark World. The game leaves the video's room when the runner
+reports `video_end`, and it counts frames only while `video_get_status()` says that the video plays. Both come from
+each PC's own video player, which starts with a different latency everywhere. Where the player can't decode the
+video, as under Proton, it never starts and never ends, so the game waited in a black room forever (issue #63).
+
+So online (and in solo, record and replay) everything the game reads about the video comes from the lockstep frame
+counter, like the virtual audio clock:
+
+- `video_open`, `video_close`, `video_pause` and `video_resume` still drive the real player where it works, and keep
+  the state of the virtual one. The game also hands `video_resume` over without calling it
+  (`scr_script_delayed(video_resume, 90)`), so the patcher replaces that reference too (`REF_RULES`).
+- `video_get_status`, `video_get_position` and `video_get_duration` answer from the virtual one. The length stands in
+  `dronline_video_length()` (910 frames for both language versions), because a PC that can't play the video can't
+  tell its length either. A video that is not listed there counts as 30 s and leaves a line in `drnet.log`.
+- When the length is over, `dronline_video_step()` sends the game `video_start` and `video_end` in the same frame on
+  every machine. The start goes first because the game acts on the end only after a start. The runner's own
+  `video_end` is ignored online (`dro_async_type()`); its own `video_start` goes through, because only drawing
+  follows it.
+- The game remembers in `dr.ini` that the video did not finish last time and then asks whether to skip it. That file
+  differs between the PCs, so online the question is not asked (`dro_video_ini_value()`).
+
+A PC that can't show the video keeps a black screen for its 30 seconds, with a line that says why
+(`dronline_draw_video_note()`), and goes on together with the others. If the game runs slower than 30 frames per
+second, the real video ends a little before the game goes on.
+
+Tested in the game (2026-12-21, Wine 9.0, one PC): a host that plays the video and a client without a decoder left
+the room in the same frame with equal state hashes, also with 80 ms of added latency and a client whose `dr.ini` says
+that the video failed last time. Not tested yet between two PCs or under Proton. Chapter 3 plays a video as well; the
+port needs its length in `dronline_video_length()`.
 
 Local-only keys (`Esc` held to quit, `F4` fullscreen) read the real keyboard; they do not change game state.
