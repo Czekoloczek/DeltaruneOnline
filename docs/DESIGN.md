@@ -546,9 +546,11 @@ A PC that can't show the video keeps a black screen for its 30 seconds, with a l
 (`dronline_draw_video_note()`), and goes on together with the others. If the game runs slower than 30 frames per
 second, the real video ends a little before the game goes on.
 
-Tested in the game (2026-12-21, Wine 9.0, one PC): a host that plays the video and a client without a decoder left
-the room in the same frame with equal state hashes, also with 80 ms of added latency and a client whose `dr.ini` says
-that the video failed last time. Not tested yet between two PCs or under Proton. Chapter 3 plays a video as well; the
-port needs its length in `dronline_video_length()`.
+Tested in the game with copies on one PC (2026-12-21 and 22). Wine 9.0: a host that plays the video and a client
+without a decoder left the room in the same frame with equal state hashes, also with 80 ms of added latency and a
+client whose `dr.ini` says that the video failed last time. Real Proton (GE-Proton10-34, neither copy can play the
+video): the same, with and without 80 ms. Windows: the video shows in both copies; their players ended it at frames
+1788 and 1789, and both copies left at frame 1792. Not tested yet between two PCs. Chapter 3 plays a video as well;
+the port needs its length in `dronline_video_length()`.
 
 Local-only keys (`Esc` held to quit, `F4` fullscreen) read the real keyboard; they do not change game state.
