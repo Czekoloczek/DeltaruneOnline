@@ -118,8 +118,9 @@ jobs:
         env:
           WERSJA: 2.1.354
         run: |
+          # Limit obejmuje całą próbę, bo program pobiera instalator, a nie ten curl.
           for proba in 1 2 3; do
-            if curl -fsSL https://claude.ai/install.sh | bash -s -- "$WERSJA"; then break; fi
+            if timeout -k 10 180 bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash -s -- "$WERSJA"'; then break; fi
             sleep 5
           done
           "$HOME/.local/bin/claude" --version     # bez programu krok (i job) kończy się na czerwono
