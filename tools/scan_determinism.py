@@ -9,6 +9,7 @@ from collections import defaultdict
 
 HAZARDS = {
     "audio state": r"\b(audio_is_playing|audio_sound_get_track_position|audio_sound_length|audio_is_paused)\(",
+    "video": r"\bvideo_(open|pause|resume|get_status|get_position|get_duration)\b|\"video_(start|end)\"",
     "system clock": r"\b(current_time|date_current_datetime|get_timer)\b",
     "random": r"\b(random|irandom|random_range|irandom_range|choose)\(",
     "window/display": r"\b(window_get_\w+|display_get_\w+|window_has_focus)\(",
