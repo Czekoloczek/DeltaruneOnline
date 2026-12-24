@@ -767,6 +767,14 @@ class Body:
                 literal = None
                 continue
             literal = None
+            d = VAR_DECL.match(s)
+            if d:
+                # var left, top; without a value: later assignments to them set local variables. Their taint stays as
+                # it is, and a line that also gives a value goes on below, as an assignment.
+                names = [part.strip() for part in split_top(d.group(1))]
+                if all(NAME.fullmatch(x) for x in names):
+                    local.update(names)
+                    continue
             m = match_assign(s)
             nxt = self.lines[n].strip() if n < len(self.lines) else ""
             opens = m and (m.group("rhs").rstrip().endswith(("{", "[")) or

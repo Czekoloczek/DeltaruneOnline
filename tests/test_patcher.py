@@ -1092,6 +1092,20 @@ class CameraRules(unittest.TestCase):
         self.assertIn("spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);", t["gml_Object_obj_rs_Draw_0"])
         self.assertEqual(dict(unsafe), {})
 
+    def test_a_local_variable_declared_without_a_value_is_no_instance_variable(self):
+        # made up: a drawing script that only computes local variables from what it is given
+        script = ("function scr_tiles(arg0)\n{\n    %s\n    if (arg0 < 0)\n    {\n        edge = arg0 - 40;\n    }\n    else\n"
+                  "    {\n        edge = arg0;\n    }\n    draw_sprite(spr_a, 0, edge, 0);\n}")
+        for declared, listed in (("var edge;", False), ("var row, edge;", False), ("var row;", True)):
+            t, _, unsafe = self.rules({
+                "gml_GlobalScript_scr_tiles": script % declared,
+                "gml_Object_obj_wall_Draw_0": "scr_tiles(camerax());",
+            })
+            self.assertEqual("obj_wall" in unsafe or "dro_cam_s()" in t["gml_Object_obj_wall_Draw_0"], listed, declared)
+        # the declaration does not wash the camera out of a value
+        _, _, unsafe = self.rules({"gml_Object_obj_w_Draw_0": "var edge = camerax();\nvar edge;\ninstance_create(edge, 0, obj_b);"})
+        self.assertIn("obj_w", unsafe)
+
     def test_a_camera_value_in_the_target_keeps_it_off(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_slot_Draw_0": "global.slots[floor(camerax() / 40)] = 1;",

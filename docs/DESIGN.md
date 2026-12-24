@@ -58,7 +58,7 @@ last 16 frames, so a lost packet is covered by the next one. During the handshak
 refusing to start if `data.win` cannot be read — and the host rejects clients with a build, protocol or player-count
 mismatch (showing both SHA-256 hash prefixes on a `data.win` mismatch) while keeping the lobby open for valid peers
 so an incompatible or stray packet cannot abort a session. `WELCOME` carries the host's session flags (bit 0: immortal
-SOUL, below), and every machine applies the host's, so a setting that changes the game cannot differ between
+SOUL, bit 1: leash, both below), and every machine applies the host's, so a setting that changes the game cannot differ between
 players. All players must update `drnet.dll` together: mixing protocol 4 and protocol 5 peers is refused as a
 version mismatch, and mixing protocol 3 with a newer one can still hit the connection timeout on the protocol-3 side.
 State fingerprints are exchanged every 30 frames to detect desyncs.
@@ -492,7 +492,7 @@ WireGuard puts both PCs on one private network, so the game works as on a LAN:
 invisible `gamescope --backend headless` instances and prints both `drnet.log` files. Result on Chapter 5
 (Proton GE 10-34, one PC): connected at frame 1, 1500 frames in lockstep, no desync. (That run was before the
 waiting screen; since then a game that waits for the others logs "frozen at frame 1" and "connected at frame 1
-after N frames frozen, immortal SOUL off".)
+after N frames frozen, immortal SOUL off, leash off".)
 
 ## Players off screen: arrows, leash and own camera
 
@@ -656,11 +656,11 @@ even its own player. There are three answers, and each can be turned on or off:
     An empty file is not an error: `export_code.csx` writes it whole or not at all, so it means that no object has a
     parent, and the build output says so.
 
-  For Chapter 5 (1.05 with Local Multiplayer v19) that is 109 lines computed from the shared camera and 127 objects
+  For Chapter 5 (1.05 with Local Multiplayer v19) that is 103 lines computed from the shared camera and 125 objects
   that keep the own camera off. An object whose drawing code creates one of those, or activates one
   (`instance_activate_object()` of it, of a parent or of an instance the analysis can't name,
   `instance_activate_all()`), is listed too, since the list is checked once per frame, in Pre-Draw, where a
-  deactivated instance doesn't count. In 55 of the 152 Dark World rooms (14 of the 36 garden rooms) no such object is
+  deactivated instance doesn't count. In 56 of the 152 Dark World rooms (14 of the 36 garden rooms) no such object is
   placed or created at room start; many others hold one from the start, for example the culling manager that every
   culled object creates. One created later (a talk bubble, say) turns the own camera off while it exists. The
   analysis reads the decompiler's output line by line and is deliberately cautious, but it is an analysis, not a
