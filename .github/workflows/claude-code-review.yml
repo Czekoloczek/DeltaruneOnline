@@ -43,6 +43,19 @@ jobs:
                  "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6"}}
 
     steps:
+      # Przebieg `pull_request` z forka nie dostaje sekretu CLAUDE_CODE_OAUTH_TOKEN, a akcja od 1.0.290
+      # pomija wtedy przegląd i kończy się sukcesem: job byłby zielony bez żadnej recenzji (issue #65).
+      # Dlatego przerywamy od razu, na czerwono. Komentarza pod PR-em nie da się tu dodać, bo token
+      # przebiegu z forka tylko czyta. PR-y z gałęzi tego repo, także Dependabota, przechodzą dalej.
+      # Usunięte repo forka daje pustą nazwę, więc też jest traktowane jak fork.
+      - name: PR z forka, brak przeglądu Claude
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          msg="Przegląd Claude się nie odbył: ten PR pochodzi z forka, a GitHub nie udostępnia takim przebiegom sekretu CLAUDE_CODE_OAUTH_TOKEN. Żeby dostać przegląd, ktoś z prawem zapisu musi wypchnąć te commity na gałąź w $GITHUB_REPOSITORY i otworzyć PR z tej gałęzi."
+          echo "::error title=Brak przeglądu Claude (PR z forka)::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
       # Commit PR-a, a nie próbne scalenie z main: testy i pliki czytane przez przegląd odpowiadają
       # wtedy dokładnie diffowi z `gh pr diff`, a zmiana main w trakcie przebiegu ich nie zmienia.
       - uses: actions/checkout@v7

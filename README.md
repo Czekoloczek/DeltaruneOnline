@@ -139,7 +139,9 @@ From a review of the Chapter 5 code (game patch 0.253 + Local Multiplayer v19):
   them and says so.
   `bash tools/setup_env.sh` installs what it needs (Python 3.11+, mingw-w64, Wine).
 - Test with two copies of the game on one PC before testing over a network.
-- Claude reviews every pull request on its own. For a second opinion from DeepSeek, PolskiKapsel or Czekoloczek
+- Claude reviews every pull request from a branch of this repository on its own. A pull request from a fork gets no
+  review, because GitHub keeps the token from its runs, so the review check fails and says so; someone with write
+  access can push the commits to a branch here and open a pull request from it. For a second opinion from DeepSeek, PolskiKapsel or Czekoloczek
   (the only logins on the workflow's list) comments `/deepseek-review` on the pull request (options:
   `model=flash|pro`, `reasoning=none|low|high|max`). A manual run of DeepSeek Review with scope `repo` reviews the
   whole repository instead, in five parts, and puts the report on the run's page (`parts`, such as `1,2`, repeats
