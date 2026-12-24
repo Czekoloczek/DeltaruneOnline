@@ -76,7 +76,7 @@
  *                                                                    a chapter change, for the next game process)
  *
  * Options: lag = extra one-way latency in ms added to every sent packet (testing), jitter = random extra
- * 0..jitter ms (testing), maxdelay = upper limit of the automatic delay (default 6), slack = ms of one-way
+ * 0..jitter ms (testing), maxdelay = upper limit of the automatic delay (default 6, at most 7), slack = ms of one-way
  * latency that fit into a frame without waiting (default 16), session = the host's session flags (bit 0: immortal
  * SOUL): the host sends them in WELCOME and every machine applies the host's, so settings that change the game stay
  * the same everywhere (a client's own value is only logged).
@@ -102,7 +102,13 @@
 #define LAG_BIT 0x0800
 #define FRAME_MS (1000.0 / 30.0)
 #define QSIZE 1024
+/* The longest input delay, in frames. A machine that waits for frame f has sent its input up to f + its delay, so
+ * another one can run up to there and send up to that frame + its own delay + 1. A packet carries the last WINDOW
+ * frames, and f must still be among them when an earlier packet was lost: both delays together are WINDOW - 2 at most. */
+#define MAX_DELAY ((WINDOW - 2) / 2)
 #define LOBBY_SILENT_US 2000000   /* host: a client not yet welcomed that sent no HELLO for 2 s no longer counts */
+#define SLOT_BUSY_US 1000000      /* host: a client that said HELLO less than 1 s ago keeps its player number */
+#define BYE_GRACE_US 250000       /* client: how long input that the host's goodbye overtook may still arrive */
 
 /* BYE: an input packet that also says goodbye; REJECT: host refuses a HELLO (version, player count or data.win);
  * LEAVE: a client goes before it was welcomed (header only). Earlier protocol 5 builds ignore LEAVE, and the host's
@@ -176,6 +182,7 @@ static uint32_t hash_val[MAXP + 1][HRING];
 static int32_t desync_at = -1;
 static int gone[MAXP + 1];                  /* player said goodbye */
 static int32_t bye_last[MAXP + 1];          /* last frame in that goodbye */
+static uint64_t bye_us[MAXP + 1];           /* when it arrived */
 static char status[256];
 static FILE *log_file;
 static char host_addr[64] = "127.0.0.1";
@@ -306,8 +313,9 @@ static void stamp(input_pkt *k, int dest)
     }
 }
 
-/* Send player p's last WINDOW known frames ending at `last` to everyone who should get them. */
-static void send_window(int p, int32_t last)
+/* Send player p's last WINDOW known frames ending at `last` to everyone who should get them. straight: past the test
+ * latency queue, as a goodbye goes. */
+static void send_frames(int p, int32_t last, int straight)
 {
     input_pkt k; int32_t first = last - WINDOW + 1; int i;
     if (last < 0) return;
@@ -318,11 +326,13 @@ static void send_window(int p, int32_t last)
     for (i = 0; i < k.count; i++) { k.bits[i] = bits_of[p][(first + i) % RING]; k.aux[i] = aux_of[p][(first + i) % RING]; }
     if (is_host) {
         for (i = 2; i <= players; i++)
-            if (have_peer[i] && i != p) { stamp(&k, i); send_to(&peer[i], &k, sizeof(k)); }
+            if (have_peer[i] && i != p) { stamp(&k, i); (straight ? raw_send : send_to)(&peer[i], &k, sizeof(k)); }
     } else if (have_peer[1]) {
-        stamp(&k, 1); send_to(&peer[1], &k, sizeof(k));
+        stamp(&k, 1); (straight ? raw_send : send_to)(&peer[1], &k, sizeof(k));
     }
 }
+
+static void send_window(int p, int32_t last) { send_frames(p, last, 0); }
 
 static int32_t last_known(int p)
 {
@@ -554,6 +564,16 @@ static int same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b)
     return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
 }
 
+/* Does a packet of a running session come from this session (lock held)? The host takes a player's input, goodbye and
+ * hashes only from the address that said HELLO for that player, and only once everybody is in: a game of an earlier
+ * session that is still closing sends its goodbye to the same port, and that used to end the new session. A client
+ * takes everything from the host, also before WELCOME, which the host's first input can overtake. */
+static int from_session(const hdr_t *h, const struct sockaddr_in *from)
+{
+    if (!is_host) return have_peer[1] && same_addr(from, &peer[1]);
+    return connected && h->player >= 2 && h->player <= players && have_peer[h->player] && same_addr(from, &peer[h->player]);
+}
+
 /* Status text once player p's goodbye made drnet_exchange give up (lock held). */
 static void left_status(int p)
 {
@@ -671,6 +691,15 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
            again gets a new port, and takes longer than 2 s anyway. */
         if (left_us[h->player] && now - left_us[h->player] < LOBBY_SILENT_US && same_addr(&left_addr[h->player], from))
             return;
+        /* Two games with the same player number: the one that is here keeps the slot. Each HELLO used to take it from
+           the other, and the host waited for one more player without a reason on its screen. A game that starts again
+           gets in, because the old one is silent by then. */
+        if (have_peer[h->player] && !same_addr(&peer[h->player], from) && now - hello_us[h->player] < SLOT_BUSY_US) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "two players use player=%d in dronline.ini", h->player);
+            note_reject(msg, NULL);
+            return;
+        }
         peer[h->player] = *from; have_peer[h->player] = 1; hello_us[h->player] = now;
         /* WELCOME only once every player is in: a welcomed client starts playing, and with 3 players its first
            exchange would wait for a host that still waits for the third, and give up after 10 s. Clients repeat
@@ -695,6 +724,13 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
                 have_peer[h->player] = 0;
                 logm("player %d left before everybody was there (goodbye): no longer counted", h->player);
             }
+        } else if (connected && h->player >= 2 && h->player <= players && have_peer[h->player] &&
+                   same_addr(&peer[h->player], from) && !gone[h->player]) {
+            /* The LEAVE and this host's WELCOME crossed: that client never started playing, so the others would wait
+               for its first input until the 10 s timeout. It counts as a goodbye without input. */
+            gone[h->player] = 1; bye_last[h->player] = -1; bye_us[h->player] = now;
+            logm("player %d left just as everybody was there", h->player);
+            SetEvent(ev_input);
         }
     } else if (h->type == T_REJECT && !is_host && len >= (int)sizeof(reject_pkt) && have_peer[1] && same_addr(from, &peer[1])) {
         const reject_pkt *r = (const reject_pkt *)buf;
@@ -725,7 +761,7 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
         }
     } else if ((h->type == T_INPUT || h->type == T_BYE) && len >= (int)sizeof(input_pkt)) {
         const input_pkt *k = (const input_pkt *)buf; int i;
-        if (k->h.player < 1 || k->h.player > players || k->h.player == me) return;
+        if (k->h.player < 1 || k->h.player > players || k->h.player == me || !from_session(h, from)) return;
         if (is_host) measure(k->h.player, k, now);          /* every packet at the host comes straight from its client */
         else if (k->h.player == 1) { measure(1, k, now); relay_ms = k->relay_ms; }   /* others are relayed */
         for (i = 0; i < k->count && i < WINDOW; i++) put_input(k->h.player, (int32_t)k->first + i, k->bits[i], k->aux[i]);
@@ -743,12 +779,13 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
         if (h->type == T_BYE && !gone[k->h.player]) {
             gone[k->h.player] = 1;
             bye_last[k->h.player] = k->count ? (int32_t)(k->first + k->count - 1) : -1;
+            bye_us[k->h.player] = now;
             logm("player %d said goodbye (last frame %d)", k->h.player, bye_last[k->h.player]);
         }
         SetEvent(ev_input);
     } else if (h->type == T_HASH && len >= (int)sizeof(hash_pkt)) {
         const hash_pkt *x = (const hash_pkt *)buf; int s = x->frame % HRING;
-        if (x->h.player < 1 || x->h.player > players) return;
+        if (x->h.player < 1 || x->h.player > players || !from_session(h, from)) return;
         hash_frame[x->h.player][s] = (int32_t)x->frame; hash_val[x->h.player][s] = x->hash;
         if (hash_frame[me][s] == (int32_t)x->frame && hash_val[me][s] != x->hash && desync_at < 0)
             { desync_at = (int32_t)x->frame; logm("DESYNC at frame %d", desync_at); }
@@ -888,6 +925,8 @@ static int send_bye(void)
     }
     for (r = 0; r < 3; r++) {
         if (is_host) {
+            /* a client gets the other clients' input only from here: what they still need to reach my last frame */
+            if (players > 2) for (i = 2; i <= players; i++) send_frames(i, last_known(i), 1);
             for (i = 2; i <= players; i++)
                 if (have_peer[i] && !gone[i]) { stamp(&k, i); raw_send(&peer[i], &k, sizeof(k)); n++; }
         } else if (have_peer[1] && !gone[1]) {
@@ -903,7 +942,7 @@ EXPORT double drnet_option(const char *name, double value)
     if (!name) return 0;
     if (!strcmp(name, "lag")) lag_ms = value;
     else if (!strcmp(name, "jitter")) jitter_ms = value;
-    else if (!strcmp(name, "maxdelay")) max_delay = value < 0 ? 0 : (value > 30 ? 30 : (int)value);
+    else if (!strcmp(name, "maxdelay")) max_delay = value < 0 ? 0 : (value > MAX_DELAY ? MAX_DELAY : (int)value);
     else if (!strcmp(name, "slack")) slack_ms = value;
     else if (!strcmp(name, "session")) opt_session = value > 0 ? (uint32_t)value : 0;
     else return 0;
@@ -932,7 +971,8 @@ EXPORT double drnet_start(double host_flag, double port, double nplayers, double
     is_host = host_flag != 0;
     players = (int)nplayers; me = (int)my_player;
     delay_auto = dly < 0; delay = delay_auto ? 0 : (int)dly;
-    if (players < 2 || players > MAXP || me < 1 || me > players || delay > 30) { snprintf(status, sizeof(status), "bad settings"); logm("bad settings"); WSACleanup(); return 0; }
+    if (delay > MAX_DELAY) { logm("delay %d is too long, using %d", delay, MAX_DELAY); delay = MAX_DELAY; }
+    if (players < 2 || players > MAXP || me < 1 || me > players) { snprintf(status, sizeof(status), "bad settings"); logm("bad settings"); WSACleanup(); return 0; }
     if (is_host && me != 1) { snprintf(status, sizeof(status), "host must be player 1"); logm("%s", status); WSACleanup(); return 0; }
     if (!load_data_hash()) {
         snprintf(status, sizeof(status), "cannot read data.win to verify build");
@@ -962,7 +1002,7 @@ EXPORT double drnet_start(double host_flag, double port, double nplayers, double
     a.sin_port = htons(is_host ? (u_short)port : 0); a.sin_addr.s_addr = INADDR_ANY;
     if (bind(sock, (struct sockaddr *)&a, sizeof(a)) != 0) { int r = fail("bind"); closesocket(sock); sock = INVALID_SOCKET; WSACleanup(); return r; }
     for (p = 0; p <= MAXP; p++) {
-        have_peer[p] = 0; hello_us[p] = 0; left_us[p] = 0; gone[p] = 0; bye_last[p] = -1; srtt[p] = rttvar[p] = 0; rx_ts[p] = 0;
+        have_peer[p] = 0; hello_us[p] = 0; left_us[p] = 0; gone[p] = 0; bye_last[p] = -1; bye_us[p] = 0; srtt[p] = rttvar[p] = 0; rx_ts[p] = 0;
         for (i = 0; i < RING; i++) frame_of[p][i] = -1;
         for (i = 0; i < HRING; i++) hash_frame[p][i] = -1;
     }
@@ -1003,6 +1043,12 @@ static void connected_status(void)
     if (!is_host && session_flags != opt_session)
         logm("session flags %u from the host apply here (dronline.ini on this machine asks for %u)",
              (unsigned)session_flags, (unsigned)opt_session);
+    /* The game hashed frame 0 before it connected, and the host takes hashes only from a connected player. */
+    if (!is_host && hash_frame[me][0] == 0) {
+        hash_pkt x;
+        fill_hdr(&x.h, T_HASH, me); x.frame = 0; x.hash = hash_val[me][0];
+        send_to(&peer[1], &x, sizeof(x));
+    }
 }
 
 /* Connecting without blocking (the game's way since issue #46): called once per frame, so the game keeps drawing its
@@ -1152,10 +1198,11 @@ EXPORT double drnet_exchange(double frame, double my_bits)
         lock();
         ready = 1; left = 0;
         for (p = 1; p <= players; p++) if (!has_input(p, f)) { ready = 0; if (gone[p]) left = p; }
-        /* a client gets the other clients' input only through the host: once the host left, nothing missing arrives */
-        if (!ready && !left && !is_host && gone[1]) left = 1;
-        if (left) left_status(left);
         now = now_us();
+        /* a client gets the other clients' input only through the host: once the host left, nothing missing arrives,
+           apart from packets that its goodbye overtook */
+        if (!ready && !left && !is_host && gone[1] && now - bye_us[1] > BYE_GRACE_US) left = 1;
+        if (left) left_status(left);
         if (!ready && now - last_send > 16000) {             /* resend while waiting */
             send_window(me, next_target - 1);
             if (is_host) for (p = 2; p <= players; p++) send_window(p, last_known(p));
@@ -1305,7 +1352,7 @@ EXPORT double drnet_stop(void)
 #define AGENT_MAX_FRAMES 3600       /* frames in one step (2 minutes) */
 #define AGENT_MAX_INPUTS 10         /* input commands in the queue */
 #define AGENT_MAX_CMDS 32           /* commands waiting for the next game frame */
-#define AGENT_MAX_FINS 64           /* inputs waiting for their last frame to be applied (the delay is at most 30) */
+#define AGENT_MAX_FINS 64           /* inputs waiting for their last frame to be applied (the delay is at most MAX_DELAY) */
 #define AGENT_MAX_ID 96             /* an id as JSON text */
 #define AGENT_MAX_DEPTH 32          /* nesting of a JSON value the reader skips */
 #define AGENT_OUT_MAX (4 << 20)     /* bytes of replies waiting to be sent: more, and the agent has stopped reading */

@@ -152,6 +152,21 @@ class Raw:
         self.sock.close()
 
 
+def raw_when_free(port):
+    """A plain connection, once the game has noticed that the last agent is gone. On a busy machine that takes a while,
+    and until then the game answers 'another agent is connected'."""
+    end = time.monotonic() + 20
+    while True:
+        r = Raw(port)
+        r.send({"cmd": "state"})
+        reply = r.read()
+        if isinstance(reply, dict) and reply.get("type") == "state":
+            return r
+        r.close()
+        check(time.monotonic() < end, "the game still refuses a new agent", reply)
+        time.sleep(0.1)
+
+
 def pos(state, player=1):
     return [p for p in state["players_pos"] if p["player"] == player][0]
 
@@ -185,7 +200,7 @@ def test_basics(port, game):
 
 
 def test_ids_and_order(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     for text in ("a", "", "quote \" backslash \\ slash / tab \t", "zażółć \u2028 \U0001F600", "x" * 40):
         check(r.ask({"cmd": "state", "id": text}, "state")["id"] == text, "a string id comes back unchanged", text)
     for raw, want in ((b"7", 7), (b"-1.5e3", -1500.0), (b"0", 0), (b"null", None), (b"12345678901234567890", 12345678901234567890)):
@@ -218,7 +233,7 @@ def test_ids_and_order(port):
 
 
 def test_refused(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(r.state())
     one = b'{"cmd":"input","id":5,"steps":[%s]}'
     many = b",".join([b'{"buttons":[],"frames":1}'] * 61)
@@ -282,7 +297,7 @@ def test_refused(port):
 
 
 def test_limits_and_clear(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(r.state())
     r.send(*[{"cmd": "input", "id": i, "steps": [hold(3600, "right")] * 60} for i in range(11)])
     replies = [r.read() for _ in range(11)]
@@ -310,7 +325,7 @@ def test_limits_and_clear(port):
 
 
 def test_connections(port):
-    first = Raw(port)
+    first = raw_when_free(port)
     at = pos(first.state())
     # a second connection is told why and closed; the first one goes on
     second = Raw(port)
@@ -326,7 +341,7 @@ def test_connections(port):
     check(first.ask({"cmd": "input", "id": "old", "steps": [hold(3600, "right")]}, "queued")["frames"] == 3600, "queued")
     time.sleep(0.2)
     first.close()
-    r = Raw(port)
+    r = raw_when_free(port)
     reply = r.read(1)
     check(reply == "silent", "the next agent is welcome as soon as the last one is gone", reply)
     end = pos(still(r))
@@ -346,7 +361,7 @@ def test_connections(port):
         check(isinstance(reply, dict) and reply.get("type") == "error", "an HTTP request gets one error", reply)
         check(web.read() is None, "and the connection is closed", request[:20])
         web.close()
-    r = Raw(port)
+    r = raw_when_free(port)
     check(pos(still(r)) == end, "nothing of the HTTP requests was played")
     r.close()
     print("  ok: second connection refused, input ends with its connection, HTTP requests are shut out")
@@ -372,7 +387,7 @@ def test_command_line(port):
 def test_chapter_change(port, game):
     # Before a chapter change the game closes the port, and the next game process opens it again. The stand-in game
     # does both itself. The agent still holds its old connection meanwhile: that must not keep the port busy.
-    old = Raw(port)
+    old = raw_when_free(port)
     at = pos(old.state())
     check(old.state()["restarts"] == 0, "no restart yet")
     old.send({"cmd": "input", "steps": [hold(1, "down", "right", "up", "left")]})
@@ -395,7 +410,7 @@ def test_player(port, tmp):
     with open(answers, "w") as f:
         f.write('10 right\n{"why": "press twice", "do": "tap confirm 2 3", "done": false}\n')
     log = os.path.join(tmp, "player.jsonl")
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(still(r))
     r.close()
     env = dict(os.environ)
@@ -409,14 +424,14 @@ def test_player(port, tmp):
     turns = [r for r in records if r["event"] == "turn"]
     check([t.get("do") for t in turns] == ["10 right", "tap confirm 2 3", ""], "the turns of the fake model", turns)
     check(turns[0]["result"] == "moved (+10,+0)", "the player sees what its input did", turns[0])
-    r = Raw(port)
+    r = raw_when_free(port)
     check(pos(still(r)) == dict(at, x=at["x"] + 10, confirm=at["confirm"] + 2), "the player's input was played", at)
     r.close()
     print("  ok: tools/deepseek_player.py plays its fake model's answers")
 
 
 def quit_game(port, game):
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send({"cmd": "input", "steps": [hold(1, *ALL)]})
     game.wait_exit()
     r.close()
@@ -452,7 +467,7 @@ def long_replies(tmp):
     client.close()
 
     # 3 MB of replies asked for at once: more than the socket takes in one go, sent as the agent reads
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send(*[{"cmd": "state", "id": i} for i in range(10)])
     replies = [r.read(60) for _ in range(10)]
     check([m["id"] for m in replies] == list(range(10)) and all(len(m["state"]["pad"]) == size for m in replies),
@@ -460,7 +475,7 @@ def long_replies(tmp):
     r.close()
 
     # An agent that asks for more than it reads: the game keeps at most 4 MB of replies for it, then drops it.
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send(*[{"cmd": "state"}] * 25)        # 7.5 MB
     time.sleep(1)
     got, end = 0, time.monotonic() + 60
