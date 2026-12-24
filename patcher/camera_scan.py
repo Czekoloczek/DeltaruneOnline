@@ -74,7 +74,8 @@ variables of the instance it runs for. A call through a variable changes state a
 (spawn(camerax()) where spawn = scr_spawn_at: script_info, held; self.spawn(...) also where a script is called spawn:
 fields). Where one reads or moves the camera, that lists the object; for that a method is found by name, whichever
 object defines it. A function passed to a script as an argument (a parameter: a bare arg0, arg1, ... holds what each
-call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed.
+call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed, nor is one that
+script_execute() or method_call() gets from an expression (script_execute(k ? a : b)).
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -1718,7 +1719,10 @@ TIME_OFF = "(obj_time, whose Post-Draw and Begin Step put the shared camera back
 METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:method\s*\((?P<bind>.*?),\s*)?function\b")
 # a function given as an argument inside method(inst, function(...) {...}), bound to inst
 METHOD_ARG = re.compile(r"\bmethod\s*\((?P<bind>.*?),\s*function\b")
-SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*([A-Za-z_]\w*)\s*(?:,\s*|(?=\)))")
+# script_execute(f, ... with a function given by name, also the variable of an instance (self.f, a[i].f)
+SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*"
+                            r"((?:[A-Za-z_]\w*(?:\[(?:[^][\"'\n]|\[[^][\"'\n]*\])*\])*\s*\.\s*)*[A-Za-z_]\w*)"
+                            r"\s*(?:,\s*|(?=\)))")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller
@@ -1728,9 +1732,10 @@ PARAM = re.compile(r"arg(?:ument)?\d+")
 
 def direct_calls(text):
     """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes (script_execute_ext()
-    and method_call() pass an array, which stands for the first argument here: scr_x([a, b])). A line break inside
-    what it replaces stays, so that every line keeps its number: the patcher fixes the lines by their numbers."""
-    return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(" + "\n" * m.group(0).count("\n"), text)
+    and method_call() pass an array, which stands for the first argument here: scr_x([a, b])); script_execute(self.f)
+    is self.f(). A line break inside what it replaces stays, so that every line keeps its number: the patcher fixes
+    the lines by their numbers."""
+    return SCRIPT_EXECUTE.sub(lambda m: re.sub(r"\s*\.\s*", ".", m.group(1)) + "(" + "\n" * m.group(0).count("\n"), text)
 
 
 def function_refs(texts, methods, scripts):

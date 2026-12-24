@@ -575,11 +575,11 @@ even its own player. There are three answers, and each can be turned on or off:
   end), which are resolved where they are called; where such a script sets that parameter itself, the objects it sets
   it to count too, and anything else lists the object. What it finds there counts for the object whose drawing code
   ran them, also when they are reached through the scripts that drawing code calls; `script_execute(scr_x, ...)`
-  counts as a call of `scr_x`, as do `script_execute_ext()` and `method_call()` (one spread over several lines keeps
-  them, since the patcher fixes lines by their numbers), and a call whose arguments go on over several lines is read
-  whole, where it starts, also for the camera in its arguments (`spawn(` with `camerax());` on the next line). The
-  default values of a function's parameters count as the first lines of its body, where a call that leaves one out
-  runs them
+  counts as a call of `scr_x` and `script_execute(self.f)` as one of `self.f`, as with `script_execute_ext()` and
+  `method_call()` (one spread over several lines keeps them, since the patcher fixes lines by their numbers), and a
+  call whose arguments go on over several lines is read whole, where it starts, also for the camera in its arguments
+  (`spawn(` with `camerax());` on the next line). The default values of a function's parameters count as the first
+  lines of its body, where a call that leaves one out runs them
   (`function scr_drop(arg0 = camerax())`; one of Chapter 5's methods has defaults like that), strings included, so a
   default that sets a menu value by name (`arg0 = variable_global_set("menuno", 1)`) counts as below. A function kept
   in a variable is followed too: a method (`shake = function() {...}`, also
@@ -606,8 +606,10 @@ even its own player. There are three answers, and each can be turned on or off:
   object; for that a method is found by name, whichever object defines it, which errs on the side of listing. A
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
   holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
-  followed. A user event run on, or the destruction or creation of, an instance the analysis can't name (a variable,
-  also one whose name starts with `obj_` where the game's code binds that name as a variable, as in
+  followed, nor is one that `script_execute()` or `method_call()` gets from an expression
+  (`script_execute(k ? a : b)`). A user event run on, or the destruction or creation of, an instance the analysis
+  can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
+  as in
   `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an
   object number the decompiler left as a number) lists the object too, since its events can't be looked up, and so
   does an event that `event_perform()` runs where the type is not written out, or that `event_perform_object()` runs.

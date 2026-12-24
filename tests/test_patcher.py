@@ -783,14 +783,28 @@ class CameraRules(unittest.TestCase):
             with self.subTest(text):
                 self.assertIn("obj_a", self.rules({**script, "gml_Object_obj_a_Draw_0": text})[2])
 
+    def test_a_function_of_an_instance_run_through_script_execute_is_read_like_a_call(self):
+        create = "f = function()\n{\n    x = camerax();\n};"
+        for text in ("method_call(self.f, []);", "script_execute(self.f);", "script_execute(obj_ctl.f, 1);",
+                     "script_execute_ext(other . f, [0]);", "method_call(obj_ctl.child.f, []);",
+                     "method_call(inst[i].f, []);", "script_execute(global.list[n div 2][pick[0]].f, 1);"):
+            with self.subTest(text):
+                _, _, unsafe = self.rules({"gml_Object_obj_ctl_Create_0": create, "gml_Object_obj_a_Draw_0": text})
+                self.assertIn("obj_a", unsafe)
+
     def test_a_script_execute_over_several_lines_keeps_the_line_numbers(self):
         # the patcher fixes lines by their numbers: one line fewer in the analysis's copy would wrap the line above
         t, _, unsafe = self.rules({
             "gml_GlobalScript_scr_nop": "function scr_nop(arg0)\n{\n    return arg0;\n}",
             "gml_Object_obj_se_Draw_0": "script_execute(scr_nop,\n    0);\nglobal.unrelated = 0;\n"
                                         "global.spot = camerax();",
+            "gml_Object_obj_sf_Create_0": "f = function()\n{\n    image_index = 1;\n};",
+            "gml_Object_obj_sf_Draw_0": "script_execute(self\n    .f,\n    0);\nglobal.unrelated = 0;\n"
+                                        "global.spot = camerax();",
         })
         self.assertEqual(t["gml_Object_obj_se_Draw_0"], "script_execute(scr_nop,\n    0);\nglobal.unrelated = 0;\n"
+                                                        "global.spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);")
+        self.assertEqual(t["gml_Object_obj_sf_Draw_0"], "script_execute(self\n    .f,\n    0);\nglobal.unrelated = 0;\n"
                                                         "global.spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);")
         self.assertEqual(dict(unsafe), {})
 
