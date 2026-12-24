@@ -43,13 +43,21 @@ instance_deactivate_all(true) that obj_time runs itself: stopped_objects), destr
 obj_time's Post-Draw puts the shared camera back, and its Begin Step does where that didn't run, and neither runs
 then. A name read as receiver.name counts only where the receiver can be the object (its family, other, a variable or
 an array element). A script that returns a value computed from such a variable carries it to its caller (scripts run
-in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that does. A script
-that returns what a state-changing call gives (return instance_create(...)) changes state, and a camera value in the
-arguments of a call that changes state counts also where the script stores something of its own (Body.calls). What
-the scripts do is read again until nothing is added (script_info). script_execute(scr_x, ...) reads as scr_x(...), on
-the same lines (direct_calls), and a call whose arguments go on over several lines is read whole, where it starts
-(statement, joined_statements: also the camera in its arguments). The default values of a function's parameters are
-the first lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
+in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that does, and so does
+a call of either further down or through a variable (returning_scripts). Everything that a call runs further down also
+decides whether the logic sets a variable before it reads it (overwritten_first), and a variable that only drawing code
+reads counts as read by logic where drawing code copies it into one that logic reads (drawn_only). A declaration of
+several variables reads as one per name (statements), and what a for loop's header sets counts too. A function made
+inside other code has local variables of its own (function_scopes). A camera value in a struct or an array counts for
+the variable that gets it, also where it goes on over several lines (Body.read). What a loop's round leaves in a local
+variable is there in the next one, and a loop that the camera ends (break, exit, until) runs its lines and its
+condition as often as the camera says (Body.scan). A script that returns what a state-changing call gives (return
+instance_create(...)) changes state, and a camera value in the arguments of a call that changes state counts also where
+the script stores something of its own (Body.calls). What the scripts do is read again until nothing is added
+(script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines, as do script_execute_ext() and
+method_call() (direct_calls), and a call whose arguments go on over several lines is read whole, where it starts
+(statement, joined_statements: also the camera in its arguments). The default values of a function's parameters are the
+first lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
 variable_global_set("menuno", 1) there sets a menu value (signature_defaults).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
@@ -93,6 +101,7 @@ It is deliberately on the cautious side: a hit may be harmless, but a missed one
 import os
 import re
 from collections import defaultdict
+from itertools import chain
 
 CAM_READ = re.compile(
     r"\b(?:camerax|cameray|cameraxy)\s*\("
@@ -148,10 +157,15 @@ SET_BY_NAME = re.compile(r"\b(variable_global_set|variable_instance_set|variable
 BIND_BY_KEY = re.compile(r"\[\s*\$\s*(@?\"[^\"\n]*\")\s*\](?:\s*(?:\?\?|[-+*/%|&^])?=(?!=)|[ \t]*(?:\+\+|--))")
 BIND_FUNCTION = re.compile(r"\bfunction\b[^(\n]*\(")
 VAR_KW = re.compile(r"var\s+")
+# the rest of a declaration after a value over several lines: var a = {...}, b = f();
+AFTER_LITERAL = re.compile(r"[}\]]\s*,\s*(?=[A-Za-z_]\w*\s*(?:=(?!=)|,|;|$))")
 # an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
 ACCESSOR = re.compile(r"\[\s*[?|#@$]")
-INCDEC = re.compile(r"^(?:\+\+|--)\s*(?P<a>[\w.\[\]]+)\s*;?$|^(?P<b>[\w.\[\]]+)\s*(?:\+\+|--)\s*;?$")
 CONTROL = re.compile(r"^(?:else\s+)?(?:if|while|for|switch|repeat|with|until)\s*\((?P<cond>.*)\)\s*;?$")
+BRANCH = re.compile(r"(?:case\b.*|default\s*):$")
+ELSE = re.compile(r"else\b")
+RETURN = re.compile(r"return\b")
+LOOP = re.compile(r"(?:else\s+)?(?:while|for|repeat|with)\b")
 CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 # a call, and whether it names an instance (a dot before the name: self.f(), obj_x.f(), a[0].f())
 QUALIFIED_CALL = re.compile(r"(\.\s*)?\b([A-Za-z_]\w*)\s*\(")
@@ -458,6 +472,43 @@ def strip_comments(text):
     return "".join(out)
 
 
+def declarations(s):
+    """The statement as one declaration per name: var a, b = f(1, 2), c = b; gives var a, var b = f(1, 2) and var c = b,
+    in the order they run. Anything else is given back as it is."""
+    d = VAR_DECL.match(s)
+    names = [part.strip() for part in split_top(d.group(1))] if d else ()
+    return ["var " + part for part in names if part] if len(names) > 1 else [s]
+
+
+def statements(lines):
+    """For each line (without its strings), its statements, stripped: a declaration as one per name (declarations()),
+    also what comes after a value over several lines (var a = {...}, b = f(); where } is on a line of its own). Not
+    where a parenthesis of the declaration is still open: there such a line belongs to the parameters of a function
+    or to the arguments of a call."""
+    out = []
+    opened = []     # the declarations that can still go on: [indentation, parentheses left open]
+    for line in lines:
+        s = line.strip()
+        ind = len(line) - len(line.lstrip(" "))
+        parts = [s]
+        while s and opened and (ind < opened[-1][0] or (ind == opened[-1][0] and s[0] not in "{}[]" and
+                                                        not opened[-1][1])):
+            opened.pop()
+        if s and opened:
+            here = ind == opened[-1][0] and not opened[-1][1]
+            m = AFTER_LITERAL.match(s) if here else None
+            opened[-1][1] += s.count("(") - s.count(")")
+            if m:
+                parts = declarations("var " + s[m.end():])
+            elif here and s[0] in "}]":
+                opened.pop()
+        if VAR_KW.match(s):
+            parts = declarations(s)
+            opened.append([ind, s.count("(") - s.count(")")])
+        out.append(parts)
+    return out
+
+
 class Assignment:
     """One `[var ]target op value[;]` line, read by match_assign: group() and span() for var, lhs, op and rhs, as a
     regular expression's match gives them."""
@@ -528,6 +579,14 @@ def match_assign(s):
     return Assignment(s, spans)
 
 
+def match_step(s):
+    """A ++ or -- statement (global.slot[i + 1]++), read like match_assign() reads target += 1, or None."""
+    t = s.rstrip("; ")
+    t = t[2:] if t.startswith(("++", "--")) else t[:-2] if t.endswith(("++", "--")) else ""
+    m = match_assign(t.strip() + " += 1")
+    return m if m and m.group("rhs") == "1" else None
+
+
 def outside_index(target):
     """The target without what its brackets hold: a.b[c.d].e -> a.b[].e"""
     out, depth = [], 0
@@ -543,6 +602,35 @@ def outside_index(target):
         elif depth == 0:
             out.append(c)
     return "".join(out)
+
+
+def match_call_field(s):
+    """instance_find(obj_x, 0).hp = 1, also op=, ++ and an index: (the call, the rest as match_assign() or match_step()
+    reads it with `other` for the instance that the call gives), or ("", None)."""
+    step = s[:2] if s.startswith(("++", "--")) else ""
+    depth, cut = 0, 0
+    for i, c in enumerate(s):
+        depth += (c in "([") - (c in ")]")
+        if c == "=" and depth == 0:
+            break
+        if c == ")" and depth == 0 and s[i + 1:i + 2] in (".", "["):
+            cut = i + 1
+    rest = step + ("other" if s[cut:cut + 1] == "." else "other.it") + s[cut:]
+    m = (match_assign(rest) or match_step(rest)) if cut else None
+    return (s[len(step):cut], m) if m else ("", None)
+
+
+def place(target):
+    """What decides where the target is: its indexes, and what stands before its last .name (not that name itself:
+    global.row is one place, whatever a local variable row holds)."""
+    depth, at = 0, -1
+    for i, c in enumerate(target):
+        depth += (c == "[") - (c == "]")
+        if c == "." and depth == 0:
+            at = i
+    if at < 0:
+        return target[len(_base(target)):]
+    return target[:at] + re.sub(r"^\.\s*\w+", "", target[at:])
 
 
 def writes_field(target):
@@ -562,6 +650,14 @@ def signature_end(lines, i):
             k += 1
             depth += paren_depth(lines[k])
     return k
+
+
+def parameters(lines, i):
+    """The names of the parameters of the function that starts on line i."""
+    sig = strip_strings("\n".join(lines[i:signature_end(lines, i) + 1]))
+    m = FUNC_OPEN.search(sig)
+    names = split_top(sig[m.end():close_paren(sig, m.end() - 1)]) if m else ()
+    return [n.group(0) for n in (NAME.match(p.strip()) for p in names) if n]
 
 
 # a parameter with a default value: arg1 = 0
@@ -615,17 +711,31 @@ def split_functions(texts):
             j = k + 1
             while j < len(lines) and lines[j] != "}":
                 j += 1
-            sig = strip_strings("\n".join(lines[i:k + 1]))
-            params = [n.group(0) for n in (NAME.match(p.strip()) for p in
-                                           split_top(sig[m.end():close_paren(sig, m.end() - 1)])) if n]
-            funcs[m.group(1)] = (entry, params, function_lines(lines, i, j - 1))
+            funcs[m.group(1)] = (entry, parameters(lines, i), function_lines(lines, i, j - 1))
             i = j + 1
     return funcs
 
 
+class Region:
+    """An open control region of Body.read(): its indentation, whether it runs by a camera condition (cam), and for a
+    loop the number of its line (loop; 0 for a switch, None for any other). tainted is its function's set of local
+    variables that hold a camera value, before what of it was there where the region begins, and cleared what a line
+    in it gave a new value: that counts down to the region's end, or to its next branch (join())."""
+
+    def __init__(self, ind, cam, loop, tainted):
+        self.ind, self.cam, self.loop, self.tainted = ind, cam, loop, tainted
+        self.before, self.cleared = frozenset(tainted), set()
+
+    def join(self):
+        """The other ways through the region did not run the lines that gave these a new value."""
+        self.tainted |= self.cleared
+        self.cleared.clear()
+
+
 class Body:
     """One event or function, scanned line by line; a statement that goes on over lines as one, on its first line
-    (joined_statements(): the arguments of a call are read whole, where the call starts).
+    (joined_statements(): the arguments of a call are read whole, where the call starts), and a declaration of several
+    variables as one per name (statements()).
     hits: (kind, line, target, text, via, direct); direct = the value comes straight from a camera read on that
     line (not through a local variable, a script's own stores or a camera condition), so wrapping the line's
     right-hand side in the shared camera is enough."""
@@ -637,7 +747,7 @@ class Body:
         self.info = info
         # what taints: the camera (default), or with `source` the names of instance variables that hold a value
         # computed from it (var_escapes), read by logic where the camera itself is the shared one; then `returning`
-        # names the scripts and methods that return a value computed from those variables
+        # names the scripts and methods, and the variables holding one, that return a value computed from those
         self.source = source or CAM_READ
         self.var_mode = source is not None
         self.returning = set(returning)
@@ -691,27 +801,83 @@ class Body:
                 self.hits.append(("store", n, kind if kind != "call" else "call " + name, s, "", False))
 
     def scan(self):
-        local = set(self.params) | {"argument", "argument_count"} | {"argument%d" % k for k in range(16)}
-        tainted = set()
-        ctl = []                 # open control regions: (indent, from a camera condition)
+        """Reads the body, again until nothing is added for the later rounds of its loops: what a round leaves in a
+        local variable is there when the next one starts, and a loop that ends by the camera (break, exit, until)
+        runs all its lines more or less often by it."""
+        rounds = {}     # line of a loop -> (the local variables tainted by a round, [ends by the camera])
+        while self.read(rounds):
+            self.hits, self.menu_lines, self.cam_vars = [], set(), set()
+            self.reads = self.writes = self.effects = self.returns = False
+        return self
+
+    def read(self, rounds):
+        """One pass over the lines. True when it added to `rounds` (scan())."""
+        args = {"argument", "argument_count"} | {"argument%d" % k for k in range(16)}
+        # each function has its own local variables, also one made inside this code: scope -> (local, tainted)
+        scope = function_scopes(self.lines)
+        frames = {0: (args | self.params, set())}
+        grew = False
+        ctl = []                 # open control regions (Region)
+
+        def region(cam, loop):
+            """Opens a region on this line; a loop's round begins with what the round before leaves tainted."""
+            names, ended = rounds.setdefault(n, (set(), [])) if loop else ((), ())
+            tainted.update(names)
+            ctl.append(Region(ind, cam or bool(ended), n if loop else loop, tainted))
+            return ctl[-1]
+
+        def close():
+            """Closes the innermost region. True when a loop's round leaves something new for the next one."""
+            r = ctl.pop()
+            r.join()
+            if not r.loop or r.tainted - r.before <= rounds[r.loop][0]:
+                return False
+            rounds[r.loop][0].update(r.tainted - r.before)
+            return True
+
+        def clear(name):
+            """A new value for a local variable, not from the camera: for the rest of the region it is in."""
+            if name in tainted:
+                tainted.discard(name)
+                if ctl and ctl[-1].tainted is tainted:
+                    ctl[-1].cleared.add(name)
+
+        def ends():
+            """The camera decides how often the loops around this line run: the innermost for a break (none where it
+            leaves a switch), all of this function for an exit or a return. True when that is new."""
+            around = [r.loop for r in ctl if r.loop is not None and r.tainted is tainted]
+            new = [x for x in (around[-1:] if s.startswith("break") else around) if x and not rounds[x][1]]
+            for x in new:
+                rounds[x][1].append(True)
+            return bool(new)
+
         rest = False             # an exit under a camera condition: everything after it depends on that condition
         menu = []                # open menu-only regions (indent): the own camera is off whenever they run
         withs = []               # open with-blocks (indent): their assignments write other instances
-        literal = None           # (local, indent) while inside a multi-line struct or array literal
-        for n, line in enumerate(self.lines, 1):
-            s = line.strip()
+        # scope -> (indent, what a camera value in it does) while inside a struct or an array over several lines
+        literals = {}
+        for n, line, s in [(n, line, s) for n, (line, parts) in enumerate(zip(self.lines, statements(self.lines)), 1)
+                           for s in parts]:
             if not s:
                 continue
+            if scope[n - 1] not in frames:
+                frames[scope[n - 1]] = (args | set(parameters(self.lines, scope[n - 1] - 1)), set())
+            local, tainted = frames[scope[n - 1]]
             ind = len(line) - len(line.lstrip(" "))
-            while ctl and (ind < ctl[-1][0] or (ind == ctl[-1][0] and s not in ("{", "}")
-                                               and not s.startswith("else"))):
-                ctl.pop()
+            loop = None
+            while ctl and (ind < ctl[-1].ind or (ind == ctl[-1].ind and s not in ("{", "}")
+                                                 and not ELSE.match(s))):
+                loop = ctl[-1].loop
+                grew |= close()
+            if ctl and (ind == ctl[-1].ind and ELSE.match(s) or BRANCH.match(s)):
+                ctl[-1].join()
             while menu and (ind < menu[-1] or (ind == menu[-1] and s not in ("{", "}"))):
                 menu.pop()
             while withs and (ind < withs[-1] or (ind == withs[-1] and s not in ("{", "}"))):
                 withs.pop()
             in_menu = bool(menu)
-            under = rest or any(t for _, t in ctl)
+            nxt = self.lines[n].strip() if n < len(self.lines) else ""
+            under = rest or any(r.cam for r in ctl)
             keys = call_keys(s)
             if CAM_READ.search(s) or any(self.fn(k, "reads") for _, k in keys):
                 self.reads = True
@@ -725,11 +891,45 @@ class Body:
             if in_menu:
                 self.menu_lines.add(n)
                 self.menu_lines.update(self.spans.get(n, ()))
+            if s == "do":
+                region(False, True)
+                continue
             m = CONTROL.match(s)
             if m:
                 cond = m.group("cond")
-                cam = self.is_cam(cond, tainted)
-                ctl.append((ind, cam))
+                header = []
+                for k, part in enumerate(split_top(cond, ";") if s.startswith("for") else ()):
+                    # what the header of a for loop sets, in its first and its last part
+                    for d in declarations(part.strip()) if k != 1 else ():
+                        a = match_assign(d) or match_step(d)
+                        if a and a.group("var"):
+                            local.add(_base(a.group("lhs")))
+                        if a and k == 0 and a.group("op") == "=" and a.group("lhs") in local:
+                            # it runs before the condition is read: i = 0 there gives i a new value
+                            if not self.is_cam(a.group("rhs"), tainted):
+                                clear(a.group("lhs"))
+                        if a:
+                            header.append(a.group("lhs"))
+                r = region(self.is_cam(cond, tainted),
+                           True if LOOP.match(s) else 0 if s.startswith("switch") else None)
+                # a while or a for loop reads its condition again with what a round leaves
+                again = re.match(r"(?:else\s+)?(?:while|for|until)\b", s)
+                r.cam = r.cam or bool(again) and self.is_cam(cond, tainted)
+                cam = r.cam
+                if cam and s.startswith("until") and loop and not rounds[loop][1]:
+                    rounds[loop][1].append(True)
+                    grew = True
+                for target in dict.fromkeys(header):
+                    # what the header leaves in its variables depends on every part of it
+                    if _base(target) in local and not writes_field(target):
+                        if cam or under:
+                            tainted.add(_base(target))
+                        continue
+                    self.effects = True
+                    if cam or under:
+                        if withs and not writes_field(target) and not target.startswith("global."):
+                            target = "other." + target
+                        self.hits.append(("branch", n, target, s, "", False))
                 if s.startswith("with") and not re.match(r"^\s*(?:self|id)\s*$", cond):
                     withs.append(ind)
                 # only an if whose whole condition guarantees the menu (not else if, a loop or a with-block)
@@ -737,106 +937,110 @@ class Body:
                     menu.append(ind)
                 if self.effect_calls(cond):
                     self.effects = True
-                self.calls(n, s, cond, tainted, under)
+                # a loop's condition, and the last part of a for loop, run as often as its rounds
+                often = under or bool(again) and r.cam
+                for k, part in enumerate(split_top(cond, ";") if s.startswith("for") else [cond]):
+                    self.calls(n, s, part, tainted, under if k == 0 and s.startswith("for") else often)
                 continue
             if s.rstrip(";") in ("continue", "break") and under:
                 rest = True
+                grew |= s.startswith("break") and ends()
                 continue
-            if s.rstrip(";") == "exit" or s.startswith("return"):
+            if s.rstrip(";") == "exit" or RETURN.match(s):
                 # a script returns a camera value when it returns one, answers under a camera condition, or
                 # returns an instance variable it set from the camera (instance variables count as bare names)
-                if s.startswith("return") and (self.is_cam(s[6:], tainted) or under or
-                                               any(w in self.cam_vars for w in BARE_WORD.findall(s[6:]))):
+                if RETURN.match(s) and (self.is_cam(s[6:], tainted) or under or
+                                        any(w in self.cam_vars for w in BARE_WORD.findall(s[6:]))):
                     self.returns = True
                 if under:
                     rest = True
+                    grew |= ends()
                     self.hits.append(("branch", n, "exit", s, "", False))
-                if s.startswith("return"):
+                if RETURN.match(s):
                     # return instance_create(px, 0, obj_x): the script changes state with what its caller passes
                     if self.effect_calls(s[6:]):
                         self.effects = True
                     self.calls(n, s, s[6:], tainted, under)
+                    if s[6:].strip() in ("{", "[") or (not s[6:].strip() and nxt in ("{", "[")):
+                        literals[scope[n - 1]] = (ind, None)
                 continue
-            if literal and (ind > literal[1] or s in ("{", "[")):
-                if self.is_cam(s, tainted):
-                    tainted.add(literal[0])
+            literal = literals.get(scope[n - 1])
+            if literal and (ind > literal[0] or (ind == literal[0] and s[0] in "{[}]")):
+                if self.is_cam(s, tainted) or (literal[1] is None and
+                                               any(w in self.cam_vars for w in BARE_WORD.findall(s))):
+                    if literal[1] is None:
+                        self.returns = True
+                    elif isinstance(literal[1], str):
+                        tainted.add(literal[1])
+                    elif literal[1] not in self.hits:
+                        self.hits.append(literal[1])
+                        self.cam_vars.add(_base(literal[1][2]))
+                if self.effect_calls(s):
+                    self.effects = True
+                self.calls(n, s, s, tainted, under)
+                if ind == literal[0] and s[0] in "}]":
+                    del literals[scope[n - 1]]
                 continue
-            if literal and ind == literal[1] and s.startswith(("}", "]")):
-                if self.is_cam(s, tainted):
-                    tainted.add(literal[0])
-                literal = None
-                continue
-            literal = None
+            literals.pop(scope[n - 1], None)
             d = VAR_DECL.match(s)
-            if d:
-                # var left, top; without a value: later assignments to them set local variables. Their taint stays as
-                # it is, and a line that also gives a value goes on below, as an assignment.
-                names = [part.strip() for part in split_top(d.group(1))]
-                if all(NAME.fullmatch(x) for x in names):
-                    local.update(names)
-                    continue
+            if d and NAME.fullmatch(d.group(1)):
+                # var left; without a value: later assignments to it set a local variable. Its taint stays as it is.
+                local.add(d.group(1))
+                continue
             m = match_assign(s)
-            nxt = self.lines[n].strip() if n < len(self.lines) else ""
+            step = None if m else match_step(s)     # its value stays its own: only the target or a branch counts
+            m, call = m or step, ""
+            if not m and (")." in s or ")[" in s):
+                call, m = match_call_field(s)       # what the call gives is another instance, chosen by its arguments
             opens = m and (m.group("rhs").rstrip().endswith(("{", "[")) or
                            (not m.group("rhs").strip() and nxt in ("{", "[")))
-            if opens and (m.group("var") or m.group("lhs") in local):
-                local.add(re.split(r"[\s\[.]", m.group("lhs"), 1)[0])
-                literal = (re.split(r"[\s\[.]", m.group("lhs"), 1)[0], ind)
-                if self.is_cam(m.group("rhs"), tainted):
-                    tainted.add(literal[0])
-                continue
             if m:
                 lhs, rhs, op = m.group("lhs"), m.group("rhs"), m.group("op")
                 base = _base(lhs)
                 tail = lhs[len(base):]
                 field = writes_field(lhs)
                 accessor = bool(ACCESSOR.search(lhs))
-                cam = self.is_cam(rhs, tainted) or (op != "=" and self.is_cam(lhs, tainted))
+                cam = self.is_cam(rhs, tainted) or (op != "=" and not step and self.is_cam(lhs, tainted))
                 # the target itself can depend on the camera: an index (global.slot[floor(camerax())] = 1) or the
                 # instance written to (inst.x = 1, where inst was found at the camera). Computing the value from
                 # the shared camera does not change where it goes, so such a line is never just wrapped.
-                tgt = self.is_cam(tail, tainted) or (field and self.is_cam(lhs.split(".")[0], tainted))
+                tgt = self.is_cam(place(lhs), tainted) or self.is_cam(call, tainted)
                 if self.effect_calls(rhs) or self.effect_calls(tail):
                     self.effects = True
                 self.calls(n, s, rhs, tainted, under)
+                if call:
+                    self.calls(n, s, call, tainted, under)
                 if CALL.search(tail):
                     self.calls(n, s, ACCESSOR.sub("[", tail), tainted, under)
                 if (m.group("var") or (base in local and not field)) and not accessor:
                     local.add(base)
+                    if opens:
+                        literals[scope[n - 1]] = (ind, base)
                     if cam or tgt or under:
                         tainted.add(base)
-                    elif op == "=" and "[" not in lhs and not ctl and not rest:
-                        # only an unconditional reassignment clears it: inside a branch, the other path keeps the
-                        # value from the camera
-                        tainted.discard(base)
+                    elif op == "=" and "[" not in lhs and not opens:
+                        # inside a branch or a loop only down to its end: the other path keeps the camera's value.
+                        # A literal over several lines can still read the old value: s = { k: s.k }
+                        clear(base)
                     continue
                 self.effects = True
                 if (cam or tgt or under) and not field and not accessor and not withs:
                     self.cam_vars.add(base)
+                target = lhs if not withs or field or lhs.startswith("global.") else "other." + lhs
+                if opens:
+                    literals[scope[n - 1]] = (ind, ("store", n, target, s, "", False))
                 if cam or tgt or under:
                     direct = (cam and not tgt and not under and not any(w in tainted for w in WORD.findall(rhs))
                               and not (op != "=" and self.is_cam(lhs, tainted))
                               and s.endswith(";") and ";" not in s[:-1] and n not in self.spans)
-                    target = lhs if not withs or field or lhs.startswith("global.") else "other." + lhs
                     self.hits.append(("store" if cam or tgt else "branch", n, target, s, "", direct))
-                continue
-            m = INCDEC.match(s)
-            if m:
-                target = m.group("a") or m.group("b")
-                if target.split("[")[0].split(".")[0] in local and "." not in target:
-                    if under:
-                        tainted.add(target.split("[")[0])
-                    continue
-                self.effects = True
-                if under:
-                    if withs and "." not in target:
-                        target = "other." + target
-                    self.hits.append(("branch", n, target, s, "", False))
                 continue
             if self.effect_calls(s):
                 self.effects = True
             self.calls(n, s, s, tainted, under)
-        return self
+        while ctl:
+            grew |= close()
+        return grew
 
 
 def script_info(funcs, held=(), fields=()):
@@ -891,50 +1095,63 @@ def family(obj, parents, children):
     return out
 
 
-def overwritten_first(name, bodies, funcs):
-    """True when every body that uses `name` sets it first: its first line that mentions the name, or calls a script
-    that does, is an unconditional assignment at the top of the body (indentation 0) whose value does not read the
-    name. Then a value that drawing code leaves in it never reaches that logic."""
+def value_lines(lines, i):
+    """The lines after line i that belong to a struct or an array that it gives a variable (without their strings)."""
+    s = strip_strings(lines[i]).rstrip()
+    k, ind = i + 1, len(s) - len(s.lstrip(" "))
+    if s.endswith(("{", "[", "=")):
+        while k < len(lines) and (lines[k].strip() in ("", "{", "[") or
+                                  len(lines[k]) - len(lines[k].lstrip(" ")) > ind):
+            k += 1
+    return strip_strings("\n".join(lines[i + 1:k]))
+
+
+def overwritten_first(name, bodies, runs):
+    """True when every body that uses `name` sets it first: its first line that mentions the name, or calls code that
+    does, is an unconditional assignment at the top of the body (indentation 0; also the first part of a for loop's
+    header) whose value does not read the name. Then a value that drawing code leaves in it never reaches that logic.
+    runs(call, field) gives the words of everything that a call runs, also further down (analyze())."""
     rx = re.compile(r"\b%s\b" % re.escape(name))
-    uses = {f for f, (_, _, lines) in funcs.items() if rx.search(strip_strings("\n".join(lines)))}
+
+    def uses(text):
+        return bool(rx.search(text)) or any(name in w for call in call_pairs(text) for w in runs(*call))
+
     for lines in bodies:
-        for line in lines:
+        for i, line in enumerate(lines):
             t = strip_strings(line.rstrip())
-            if not t.strip():
+            if not t.strip() or not uses(t):
                 continue
-            mentions = rx.search(t) or any(c in uses for c in CALL.findall(t))
-            if not mentions:
-                continue
-            m = match_assign(t.strip())
+            c = CONTROL.match(t) if t.startswith("for") else None
+            m = match_assign(split_top(c.group("cond"), ";")[0].strip() if c else t.strip())
             if (len(t) - len(t.lstrip(" "))) == 0 and m and not m.group("var") and m.group("op") == "=" \
-                    and m.group("lhs") == name and not rx.search(m.group("rhs")) \
-                    and not any(c in uses for c in CALL.findall(m.group("rhs"))):
+                    and m.group("lhs") == name and not uses(m.group("rhs")) and not uses(value_lines(lines, i)):
                 break
             return False
     return True
 
 
 def returning_scripts(names, rx, info, scripts):
-    """The scripts that return a value computed from the instance variables `names` (they run in the caller's scope,
-    so they read the caller's variables), also through other such scripts, and the methods (functions kept in
-    variables, not followed) whose bodies mention one of the names. scripts = (funcs, words, calls, method_words)."""
+    """The names whose call returns a value computed from the instance variables `names`: scripts (they run in the
+    caller's scope, so they read the caller's variables), also through other such calls; the methods (functions kept
+    in variables, not followed) whose bodies mention one of the names or make such a call; and the variables that hold
+    one of these. scripts = (funcs, words, script_calls, method_words, method_calls, refs)."""
     if not scripts:
         return set()
-    funcs, words, calls, method_words = scripts
-    out = {name for name, w in method_words.items() if w & names}
-    todo = {f for f in funcs if words[f] & names} | {f for f in funcs if calls[f] & out}
-    while todo:
-        new = set()
-        for f in sorted(todo):
-            if Body(funcs[f][2], funcs[f][1], info, source=rx, returning=out).scan().returns:
-                new.add(f)
-        new -= out
-        if not new:
-            break
-        out |= new
+    funcs, words, script_calls, method_words, method_calls, refs = scripts
+    out = set()
+    fresh = {m for m, w in method_words.items() if w & names}
+    todo = {f for f in funcs if words[f] & names}
+    while True:
+        out |= fresh
         # a script that calls one of them can return its value too (looked at again if it was before)
-        todo = {f for f in funcs if calls[f] & new and f not in out}
-    return out
+        todo |= {f for f in funcs if script_calls[f] & fresh and f not in out}
+        new = {f for f in sorted(todo)
+               if Body(funcs[f][2], funcs[f][1], info, source=rx, returning=out).scan().returns}
+        new |= {m for m, c in method_calls.items() if c & fresh}
+        new |= {v for v, held in refs.items() if any(t in fresh for _, t in held)}
+        fresh, todo = new - out, set()
+        if not fresh:
+            return out
 
 
 def var_escapes(seeds, bodies, info, dotted, grown=None, scripts=None):
@@ -1009,31 +1226,44 @@ def analyze(texts, parents=None):
     refs = function_refs(texts, method_set, set(funcs))
     reached_cache = {}
 
-    def reached(name, field=False):
+    def reached(name, field=False, either=False):
         """What a call of `name` runs, as far as the analysis reads it only in part: ("method", m) for a method (a
         function kept in a variable) and ("ref", s) for a script called through a variable (refs), also further down,
         through the scripts and methods that those call; ("script", s) for a script called by its name on the way.
         field: the call names an instance (self.f(), obj_x.f()), so it reads the variable even where a script has
-        that name."""
-        if (name, field) not in reached_cache:
+        that name; either: such a call counts for that script as well."""
+        key = (name, field, either)
+        if key not in reached_cache:
             out, seen, todo = set(), set(), [(name, field)]
             while todo:
                 n, fld = todo.pop()
                 if (n, fld) in seen:
                     continue
                 seen.add((n, fld))
-                if n in funcs and not fld:
+                if n in funcs and (either or not fld):
                     out.add(("script", n))
                     todo.extend(script_pairs[n])
-                    continue
+                    if not fld:
+                        continue
                 if n in method_set:
                     out.add(("method", n))
                     todo.extend(method_pairs[n])
                 for kind, t in refs.get(n, ()):
                     out.add(("ref" if kind == "script" else "method", t))
                     todo.extend(script_pairs[t] if kind == "script" else method_pairs[t])
-            reached_cache[(name, field)] = out
-        return reached_cache[(name, field)]
+            reached_cache[key] = out
+        return reached_cache[key]
+
+    method_words = {name: set(WORD.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
+                    for name, bodies in methods.items()}
+
+    def run_words(name, field):
+        """The words of each function that a call of `name` runs (reached(); field: the call names an instance)."""
+        return [method_words[t] if kind == "method" else words[t] for kind, t in reached(name, field, True)]
+
+    def scripts_run(text):
+        """The scripts that the calls in this code run, also through variables, methods and other scripts."""
+        return {t for name, field in call_pairs(text) for kind, t in reached(name, field, True) if kind != "method"}
 
     def changes(name, field, info, method_scans):
         """A call of `name` runs a function that changes state (reached(); field: the call names an instance)."""
@@ -1137,7 +1367,7 @@ def analyze(texts, parents=None):
             dotted_by[name].add(recv or "?")
         if m:
             obj = m.group("obj")
-            fs = closure(set(CALL.findall(t)) & set(funcs))
+            fs = scripts_run(t)
             logic[obj].update(WORD.findall(t))
             for f in fs:
                 logic[obj].update(words[f])
@@ -1367,44 +1597,43 @@ def analyze(texts, parents=None):
     drawn_cache = {}
     draw_bodies_cache = {}
 
+    def methods_run(text, fam):
+        """The bodies of the methods in the family's variables that the calls in this code run, also further down."""
+        names = {t for name, field in call_pairs(text) for kind, t in reached(name, field, True) if kind == "method"}
+        found = [body for t in sorted(names) for o in sorted(fam) for body, _ in functions(t, o)]
+        return list({id(body): body for body in found}.values())
+
     def draw_bodies_of(fam, entry):
-        """The family's drawing code, this entry included, and the scripts it calls (they run in its scope)."""
+        """The family's drawing code, this entry included, and the scripts and methods it calls (they run in its
+        scope; a method's text can stand in the Create event)."""
         key = (frozenset(fam), entry)
         if key not in draw_bodies_cache:
             ents = [e for o in fam for e in obj_entries.get(o, ())
                     if OBJ_EVENT.match(e).group("ev").startswith("Draw_")]
             if entry not in ents:
                 ents.append(entry)
-            called = set().union(*(set(CALL.findall(strip_strings(texts[e]))) for e in ents)) & set(funcs)
+            live = "\n".join(strip_strings(texts[e]) for e in ents)
             draw_bodies_cache[key] = [texts[e].split("\n") for e in ents] + \
-                [funcs[f][2] for f in sorted(closure(called))]
+                [funcs[f][2] for f in sorted(scripts_run(live))] + methods_run(live, fam)
         return draw_bodies_cache[key]
-    draw_escape_cache = {}
-
-    def drawing_escapes(name, fam, entry):
-        """A value kept in a variable that only drawing code reads can still reach the state through that drawing
-        code (for example a transition that later moves Kris to a position it stored)."""
-        key = (frozenset(fam), name, entry)
-        if key not in draw_escape_cache:
-            draw_escape_cache[key] = var_escapes({name}, draw_bodies_of(fam, entry), info, set(), scripts=scripts)
-        return draw_escape_cache[key]
 
     def drawn_only(name, fam, entry):
-        """The family's logic sets `name` before reading it (overwritten_first), and its drawing code, this entry
-        included, does not carry it into the state either."""
+        """The family's logic doesn't read `name`, or sets it before it does (overwritten_first), and its drawing code,
+        this entry included, does not carry it into the state either (for example a transition that later moves Kris
+        to a position it stored), also not through another variable that the logic reads."""
         key = (frozenset(fam), name, entry)
         if key not in drawn_cache:
             ents = [e for o in fam for e in obj_entries.get(o, ())]
             logic_bodies = [texts[e].split("\n") for e in ents
                             if e != entry and not OBJ_EVENT.match(e).group("ev").startswith("Draw_")]
             derived = set()
-            ok = overwritten_first(name, logic_bodies, funcs) and \
+            ok = overwritten_first(name, logic_bodies, run_words) and \
                 not var_escapes({name}, draw_bodies_of(fam, entry), info, set(), derived, scripts=scripts)
             # names that drawing code fills from it must not reach logic either (unless logic sets them first too)
             fam_logic = set().union(*(logic.get(o, set()) for o in fam))
             dot = dotted_for(fam)
             for d in derived - {name}:
-                if d in dot or (d in fam_logic and not overwritten_first(d, logic_bodies, funcs)):
+                if d in dot or (d in fam_logic and not overwritten_first(d, logic_bodies, run_words)):
                     ok = False
                     break
             drawn_cache[key] = ok
@@ -1419,9 +1648,7 @@ def analyze(texts, parents=None):
         return any(method_cam[t] if kind == "method" else info[t]["reads"] or info[t]["writes"]
                    for kind, t in reached(name, field) if kind != "script")
 
-    method_words = {name: set(WORD.findall(strip_strings("\n".join("\n".join(b) for b in bodies))))
-                    for name, bodies in methods.items()}
-    scripts = (funcs, words, calls, method_words)
+    scripts = (funcs, words, script_names, method_words, {m: {c for c, _ in p} for m, p in method_pairs.items()}, refs)
     entry_hits = {}
 
     def hits_of(entry):
@@ -1456,8 +1683,8 @@ def analyze(texts, parents=None):
         hits = []
         for kind, n, target, s, via, direct in entry_found:
             what = classify(target, fam_logic, dotted)
-            if what == "only drawn" and drawing_escapes(_base(target), fam, entry):
-                what = "read by logic"      # drawing code itself turns it into state later
+            if what == "only drawn" and not drawn_only(_base(target), fam, entry):
+                what = "read by logic"      # drawing code turns it into state later, or copies it for the logic
             if n in menu_lines and what not in ("only drawn", "exit"):
                 what = "menu only"
             elif what == "read by logic" and _base(target) not in dotted and drawn_only(_base(target), fam, entry):
@@ -1467,7 +1694,7 @@ def analyze(texts, parents=None):
                 if key not in kept:
                     if fk not in bodies_of:
                         ents = [e for o in fam for e in obj_entries.get(o, ())]
-                        fs = closure(set().union(*(set(CALL.findall(strip_strings(texts[e]))) for e in ents)) & set(funcs)) if ents else set()
+                        fs = set().union(*(scripts_run(strip_strings(texts[e])) for e in ents))
                         bodies_of[fk] = [texts[e].split("\n") for e in ents] + [funcs[f][2] for f in sorted(fs)]
                     kept[key] = not var_escapes({_base(target)}, bodies_of[fk], info, dotted, scripts=scripts)
                 if kept[key]:
@@ -1491,7 +1718,7 @@ TIME_OFF = "(obj_time, whose Post-Draw and Begin Step put the shared camera back
 METHOD_DEF = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:method\s*\((?P<bind>.*?),\s*)?function\b")
 # a function given as an argument inside method(inst, function(...) {...}), bound to inst
 METHOD_ARG = re.compile(r"\bmethod\s*\((?P<bind>.*?),\s*function\b")
-SCRIPT_EXECUTE = re.compile(r"\bscript_execute\s*\(\s*([A-Za-z_]\w*)\s*(?:,\s*|(?=\)))")
+SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*([A-Za-z_]\w*)\s*(?:,\s*|(?=\)))")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller
@@ -1500,7 +1727,8 @@ PARAM = re.compile(r"arg(?:ument)?\d+")
 
 
 def direct_calls(text):
-    """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes. A line break inside
+    """The code with script_execute(scr_x, a, b) written as scr_x(a, b), the call that it makes (script_execute_ext()
+    and method_call() pass an array, which stands for the first argument here: scr_x([a, b])). A line break inside
     what it replaces stays, so that every line keeps its number: the patcher fixes the lines by their numbers."""
     return SCRIPT_EXECUTE.sub(lambda m: m.group(1) + "(" + "\n" * m.group(0).count("\n"), text)
 
@@ -1515,8 +1743,8 @@ def function_refs(texts, methods, scripts):
     instance variables like any other."""
     given = defaultdict(set)
     for text in texts.values():
-        for line in text.split("\n"):
-            m = match_assign(strip_strings(line).strip())
+        for s in chain.from_iterable(statements([strip_strings(line) for line in text.split("\n")])):
+            m = match_assign(s)
             if not m or m.group("op") != "=" or "[" in m.group("lhs"):
                 continue
             value = unwrap(m.group("rhs"))
@@ -1649,7 +1877,8 @@ def function_defs(texts, scripts):
     def walk(entry, lines, base):
         # base: the instance this code runs for outside its with-blocks (an object, or None: any instance)
         skip = -1
-        for i, s, recv in with_scan(lines):
+        parts = statements([strip_strings(line) for line in lines])
+        for i, recv, plain in [(i, recv, s) for i, _, recv in with_scan(lines) for s in parts[i]]:
             if i <= skip:
                 continue    # the lines of a function made above, read for the instance it runs for
             here = base if recv is None else (None if recv == "?" else recv)   # the instance the line runs for
@@ -1661,7 +1890,6 @@ def function_defs(texts, scripts):
                 walk(entry, body, None)
                 found[named].append((here, "body", ([strip_strings(x) for x in body], CALLER)))
                 continue
-            plain = strip_strings(s)
             d = METHOD_DEF.search(plain)
             a = lhs = None
             if d:
@@ -1797,7 +2025,7 @@ def function_scopes(lines):
     one made inside another does not see the outer one's (GML has no closures)."""
     scope = [0] * len(lines)
     for k, line in enumerate(lines):
-        if FUNC_OPEN.search(strip_strings(line)):
+        if "function" in line and FUNC_OPEN.search(strip_strings(line)):
             for j in range(k + 1, function_end(lines, k) + 1):
                 scope[j] = k + 1
     return scope
@@ -1824,18 +2052,15 @@ def local_functions(lines, recv=None):
     with-block: it belongs to the function, not to an instance."""
     scope = function_scopes(lines)
     declared = set()
-    for k, line in enumerate(lines):
-        m = VAR_DECL.match(strip_strings(line).strip())
-        if m:
-            for part in split_top(m.group(1)):
-                n = NAME.match(part.strip())
-                if n:
-                    declared.add((scope[k], n.group(0)))
+    parts = statements([strip_strings(line) for line in lines])
+    for k, s in [(k, s) for k, ss in enumerate(parts) for s in ss]:
+        n = NAME.match(s, VAR_KW.match(s).end()) if VAR_KW.match(s) else None
+        if n:
+            declared.add((scope[k], n.group(0)))
     defs = defaultdict(list)
     if not declared:
         return scope, declared, defs
-    for i, s, cur in with_scan(lines, recv):
-        plain = strip_strings(s)
+    for i, cur, plain in [(i, cur, s) for i, _, cur in with_scan(lines, recv) for s in parts[i]]:
         d = METHOD_DEF.search(plain)
         a = None if d else match_assign(plain)
         if d:

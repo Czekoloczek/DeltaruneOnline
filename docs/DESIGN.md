@@ -575,10 +575,11 @@ even its own player. There are three answers, and each can be turned on or off:
   end), which are resolved where they are called; where such a script sets that parameter itself, the objects it sets
   it to count too, and anything else lists the object. What it finds there counts for the object whose drawing code
   ran them, also when they are reached through the scripts that drawing code calls; `script_execute(scr_x, ...)`
-  counts as a call of `scr_x` (one spread over several lines keeps them, since the patcher fixes lines by their
-  numbers), and a call whose arguments go on over several lines is read whole, where it starts, also for the camera
-  in its arguments (`spawn(` with `camerax());` on the next line). The default values of a function's parameters
-  count as the first lines of its body, where a call that leaves one out runs them
+  counts as a call of `scr_x`, as do `script_execute_ext()` and `method_call()` (one spread over several lines keeps
+  them, since the patcher fixes lines by their numbers), and a call whose arguments go on over several lines is read
+  whole, where it starts, also for the camera in its arguments (`spawn(` with `camerax());` on the next line). The
+  default values of a function's parameters count as the first lines of its body, where a call that leaves one out
+  runs them
   (`function scr_drop(arg0 = camerax())`; one of Chapter 5's methods has defaults like that), strings included, so a
   default that sets a menu value by name (`arg0 = variable_global_set("menuno", 1)`) counts as below. A function kept
   in a variable is followed too: a method (`shake = function() {...}`, also
@@ -621,11 +622,16 @@ even its own player. There are three answers, and each can be turned on or off:
   camera condition ("is this on screen?") counts as a camera read, one that returns what a state-changing call gives
   (`return instance_create(...)`) counts as changing state, a with-block over a camera expression counts as a camera
   condition, and collision events count as logic. A script that returns a value computed from a variable that drawing
-  code set from the camera carries that value to its caller. What a script does is summed up for its callers and read
-  again until nothing is added, however long the chain of scripts that call each other. A target chosen by the camera
-  (an index such as `global.slot[floor(camerax())]`, or an instance found at the camera position) counts even when
-  the value written is a constant, and a write through an accessor (`m[? key]`) goes into a data structure, also
-  through a local variable.
+  code set from the camera carries that value to its caller, also through the scripts, methods and variables holding
+  a function that it calls. Each variable of a declaration is read on its own (`var a = 0, b = camerax();`), and so
+  is what the header of a `for` loop sets; a function made inside other code has local variables of its own. A camera
+  value in a struct or an array counts for the variable that gets it, also over several lines. What one round of a
+  loop leaves in a local variable is there in the next round, and in a loop that the camera ends (`break`, `exit`,
+  `until`) every line runs as often as the camera says, its condition included. What a script does is summed up for
+  its callers and read again until nothing is added, however long the chain of scripts that call each other. A target
+  chosen by the camera (an index such as `global.slot[floor(camerax())]`, or an instance found at the camera position)
+  counts even when the value written is a constant or it is a `++`, and a write through an accessor (`m[? key]`) goes
+  into a data structure, also through a local variable.
   - a value stored straight from a camera read into a global, a data structure, or a variable that some logic
     reads (the object's own events outside drawing, its parents' and children's, the scripts they call, or any
     `obj.var`), is computed from the shared camera: the line's right-hand side becomes
@@ -634,7 +640,9 @@ even its own player. There are three answers, and each can be turned on or off:
     instance whose Create event holds one too), so a counter makes only the outermost `dro_cam_o()` put the own
     view back. A line counts as fixed only where the patcher can rewrite it (one plain assignment, a comment at
     the end is kept); any other goes to the list below;
-  - a value that only drawing code reads (also one that the object's logic always sets itself before reading it),
+  - a value that only drawing code reads (also one that the object's logic always sets itself before reading it,
+    where everything that its calls run counts as reading, however far down, and unless drawing code copies it into
+    a variable that logic reads),
     one that stays inside its object (followed through the object's logic, it reaches no position, global, other
     instance, new or destroyed instance, random number, sound, data structure or camera move that uses it), and
     code under a condition that holds only while a menu, textbox or battle is on (when the own camera is off

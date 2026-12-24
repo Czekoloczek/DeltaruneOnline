@@ -349,6 +349,342 @@ class CameraRules(unittest.TestCase):
         self.assertEqual(t["gml_Object_obj_p_Draw_0"], src, "the Step sets xx itself before it reads it")
         self.assertEqual(dict(unsafe), {})
 
+    def test_logic_that_reads_a_drawn_variable_further_down_does_not_set_it_first(self):
+        draw = {"gml_Object_obj_a_Draw_0": "spot = camerax();\ndraw_text(spot, 0, \"x\");"}
+        inner = {"gml_GlobalScript_scr_inner": "function scr_inner()\n{\n    return spot;\n}"}
+        outer = {"gml_GlobalScript_scr_outer": "function scr_outer()\n{\n    return scr_inner();\n}"}
+        top = {"gml_GlobalScript_scr_top": "function scr_top()\n{\n    return scr_outer();\n}"}
+        sets_x = {"gml_GlobalScript_scr_inner": "function scr_inner()\n{\n    x = spot;\n}"}
+        through = {"gml_GlobalScript_scr_outer": "function scr_outer()\n{\n    return look();\n}"}
+        # made while drawing, so that its own lines are no logic of the object
+        method = {"gml_Object_obj_a_Draw_0": draw["gml_Object_obj_a_Draw_0"] +
+                  "\nlook = function()\n{\n    return spot;\n};"}
+        returns = {"gml_Object_obj_a_Draw_0": draw["gml_Object_obj_a_Draw_0"] +
+                   "\nlook = function()\n{\n    return scr_inner();\n};"}
+        held = {"gml_Object_obj_a_Create_0": "look = scr_inner;"}
+        fixed = "spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);"
+        for name, step, code in (
+                ("through one script", "x = scr_outer();", (inner, outer)),
+                ("through two scripts", "x = scr_top();", (inner, outer, top)),
+                ("where the script sets the state", "scr_outer();", (sets_x, outer)),
+                ("in the value it is set to", "spot = scr_outer();\nx = spot;", (inner, outer)),
+                ("in a method", "x = look();", (method,)),
+                ("in a method of the instance", "x = self.look();", (method,)),
+                ("in a method that returns a script's value", "x = look();", (inner, returns)),
+                ("in a script called through the instance", "x = self.scr_outer();", (inner, outer)),
+                ("in the header of a loop", "for (spot = spot; spot < 9; spot++)\n{\n    y += spot;\n}", ()),
+                ("in a script kept in a variable", "x = look();", (inner, held)),
+                ("in one run by script_execute", "x = script_execute(look);", (inner, held)),
+                ("in a method that a script calls", "x = scr_outer();", (method, through))):
+            with self.subTest(name):
+                texts = {**draw, "gml_Object_obj_a_Step_0": step}
+                for part in code:
+                    texts.update(part)
+                t, _, _ = self.rules(texts)
+                self.assertIn(fixed, t["gml_Object_obj_a_Draw_0"])
+        for name, step in (("set first", "spot = 5;\nx = scr_outer();"), ("read by nothing", "x = scr_other();"),
+                           ("set by a loop's header", "for (spot = 0; spot < 3; spot++)\n{\n    y += spot;\n}")):
+            with self.subTest(name):
+                t, _, unsafe = self.rules({**draw, **inner, **outer, "gml_Object_obj_a_Step_0": step,
+                                           "gml_GlobalScript_scr_other": "function scr_other()\n{\n    return 4;\n}"})
+                self.assertEqual(t["gml_Object_obj_a_Draw_0"], draw["gml_Object_obj_a_Draw_0"])
+                self.assertEqual(dict(unsafe), {})
+
+    def test_each_variable_of_a_declaration_is_read_on_its_own(self):
+        for text in ("var row = 0, edge = camerax();\nx = edge;", "var edge = camerax(), row = 0;\nx = edge;",
+                     "var row, edge = camerax();\nx = edge;", "var edge = camerax(), row;\nx = edge;",
+                     "var row = max(1, 2), edge = max(camerax(), 3);\nx = edge;",
+                     "var row = camerax(), edge = row + 1;\nx = edge;",
+                     "var row = 0, edge = {\n    left: camerax()\n};\nx = edge.left;",
+                     "var row = {\n    left: 1\n}, edge = camerax();\nx = edge;",
+                     "var row = {\n    left: 1\n}, box, edge = camerax();\nx = edge;",
+                     "var row = function()\n{\n    return 1;\n}, edge = camerax();\nx = edge;",
+                     "var row = [\n    1\n], edge = camerax();\nx = edge;",
+                     "var row = {\n    make: function()\n    {\n        var k = 1;\n    }\n}, edge = camerax();\nx = edge;",
+                     "var row = function(arg0 = \n{\n    k: 0\n})\n{\n    return 1;\n}, edge = camerax();\nx = edge;",
+                     "var sort = function()\n{\n    var row = 0, edge = camerax();\n    x = edge;\n};",
+                     "var row = 0, box = instance_create(camerax(), 0, obj_box);"):
+            with self.subTest(text):
+                self.assertIn("obj_a", self.rules({"gml_Object_obj_a_Draw_0": text})[2])
+        for text in ("var row = 0, edge = camerax();\ndraw_text(edge, row, \"x\");\nx = row;",
+                     "var row = camerax(), edge = 0;\ndraw_text(row, 0, \"x\");\nx = edge;"):
+            with self.subTest(text):
+                self.assertEqual(dict(self.rules({"gml_Object_obj_a_Draw_0": text})[2]), {})
+
+    def test_a_new_value_counts_down_to_the_end_of_its_branch(self):
+        for text, listed in (
+                # the loop's own start value, inside a branch as well
+                ("if (y > camerax())\n{\n    for (var i = 0; i < 3; i++)\n    {\n        draw_text(i, 0, 0);\n    }\n}\n"
+                 "if (global.a)\n{\n    for (var i = 0; i < 3; i++)\n    {\n        global.n += 1;\n    }\n}", False),
+                ("var v = camerax();\nif (global.a)\n{\n    v = 0;\n    x = v;\n}", False),
+                # a function made in the branch has its own v
+                ("var v = 0;\nif (global.a)\n{\n    sort = function()\n    {\n        var v = camerax();\n        v = 0;\n"
+                 "    };\n}\nx = v;", False),
+                # the way around the branch, its else, the next case and the next round still have the old one
+                ("var v = camerax();\nif (global.a)\n{\n    v = 0;\n}\nx = v;", True),
+                ("var v = camerax();\nif (global.a)\n{\n    v = 0;\n}\nelse\n{\n    x = v;\n}", True),
+                ("var v = camerax();\nif (global.a)\n{\n    v = 0;\n}\nelse if (global.b)\n{\n    x = v;\n}", True),
+                ("var v = camerax();\nswitch (global.a)\n{\n    case 1:\n        v = 0;\n        break;\n    case 2:\n"
+                 "        x = v;\n        break;\n}", True),
+                ("var v = camerax();\nif (global.a)\n{\n    for (v = 0; v < 9; v++)\n    {\n    }\n}\nx = v;", True)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({"gml_Object_obj_a_Draw_0": text})[2], listed)
+
+    def test_what_the_header_of_a_for_loop_sets_counts(self):
+        count = {"gml_GlobalScript_scr_count": "function scr_count()\n{\n    for (row = 0; row < 3; row++)\n    {\n    }\n}"}
+        body = "\n{\n    draw_text(0, 0, \"x\");\n}\n"
+        for text in ("for (var i = camerax(); i < 100; i += 20)" + body + "x = i;",
+                     "for (var i = 0; i < camerax(); i++)" + body + "x = i;",
+                     "for (x = camerax(); x < 100; x += 20)" + body,
+                     "for (global.row = 0; global.row < camerax(); global.row++)" + body,
+                     "for (var i = 0; i < camerax(); global.row++)" + body,
+                     # in a branch that the camera decides on, for another instance, and in a script
+                     "if (camerax() > 0)\n{\n    for (global.row = 0; global.row < 3; global.row++)\n    {\n    }\n}",
+                     "var i = 0;\nif (camerax() > 0)\n{\n    for (i = 0; i < 3; i++)\n    {\n    }\n}\nx = i;",
+                     "with (obj_b)\n{\n    for (row = 0; row < camerax(); row++)\n    {\n    }\n}",
+                     "if (camerax() > 0)\n{\n    scr_count();\n}"):
+            with self.subTest(text):
+                self.assertIn("obj_a", self.rules({**count, "gml_Object_obj_a_Draw_0": text})[2])
+        for text in ("for (var i = 0; i < 100; i += 20)\n{\n    draw_text(camerax() + i, 0, \"x\");\n}\nx = i;",
+                     "for (var i = 0; i < camerax(); i++)" + body,
+                     # the second loop starts from a value of its own
+                     "for (var i = 0; i < camerax(); i++)" + body + "for (i = 0; i < 9; i++)\n{\n    x = i;\n}"):
+            with self.subTest(text):
+                self.assertEqual(dict(self.rules({"gml_Object_obj_a_Draw_0": text})[2]), {})
+
+    def test_each_variable_of_a_declaration_can_hold_a_function(self):
+        spawn = {"gml_GlobalScript_scr_spawn": "function scr_spawn(arg0)\n{\n    instance_create(arg0, 0, obj_b);\n}"}
+        for text in ("var row = 0, make = scr_spawn;\nmake(camerax());",
+                     "var row = {\n    left: 1\n}, make = scr_spawn;\nmake(camerax());",
+                     "var row = 0, make = function(arg0)\n{\n    instance_create(arg0, 0, obj_b);\n};\nmake(camerax());"):
+            with self.subTest(text):
+                self.assertIn("obj_a", self.rules({**spawn, "gml_Object_obj_a_Draw_0": text})[2])
+        # what the function makes counts, whatever it is given
+        makes = {"gml_GlobalScript_scr_make": "function scr_make()\n{\n    instance_create(0, 0, obj_b);\n}",
+                 "gml_Object_obj_b_Create_0": "x = camerax();"}
+        for text in ("var row = 0, make = scr_make;\nmake();", "var row = 0, hold = scr_make;\nmake = hold;\nmake();",
+                     "var row = 0, make;\nmake = scr_make;\nwith (obj_c)\n{\n    make();\n}"):
+            with self.subTest(text):
+                self.assertIn("obj_a", self.rules({**makes, "gml_Object_obj_a_Draw_0": text})[2])
+
+    def test_a_function_s_local_variables_are_its_own(self):
+        fixed = "spot = dro_cam_o(dro_cam_s() ? (camerax()) : 0);"
+        for inner in ("var spot = 1;", "var row = 0, spot = 1;", "for (var spot = 0; spot < 9; spot++)\n    {\n    }"):
+            with self.subTest(inner):
+                t, _, _ = self.rules({
+                    "gml_Object_obj_a_Draw_0": "sort = function()\n{\n    %s\n};\nspot = camerax();" % inner,
+                    "gml_Object_obj_a_Step_0": "x = spot;",
+                })
+                self.assertIn(fixed, t["gml_Object_obj_a_Draw_0"])
+        # a parameter is the function's own too, and a declaration that ends after a struct declares its last name
+        for text in ("sort = function(spot)\n{\n    spot = camerax();\n};",
+                     "var row = {\n    k: 1\n}, spot;\nspot = camerax();"):
+            with self.subTest(text):
+                t, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": text, "gml_Object_obj_a_Step_0": "x = spot;"})
+                self.assertEqual((t["gml_Object_obj_a_Draw_0"], dict(unsafe)), (text, {}))
+        # the last line of a default value looks like a declaration that goes on, but it names a parameter
+        t, _, _ = self.rules({
+            "gml_Object_obj_a_Draw_0": "sort = function(arg0 = \n{\n    left: 0\n}, spot = 1)\n{\n    return 0;\n};\n"
+                                       "spot = camerax();",
+            "gml_Object_obj_a_Step_0": "x = spot;",
+        })
+        self.assertIn(fixed, t["gml_Object_obj_a_Draw_0"])
+        # the function's loop gives its own i a new value, not the i around it
+        inner = "sort = function()\n{\n    for (var i = 0; i < 9; i++)\n    {\n    }\n};\n"
+        self.assertIn("obj_a", self.rules({"gml_Object_obj_a_Draw_0": "var i = camerax();\n" + inner + "x = i;"})[2])
+        inner = "sort = function()\n{\n    var i = 3;\n    x = i;\n};"
+        self.assertEqual(dict(self.rules({"gml_Object_obj_a_Draw_0": "var i = camerax();\n" + inner})[2]), {})
+
+    def test_a_drawn_value_copied_for_the_logic_is_fixed(self):
+        keep = {"gml_GlobalScript_scr_keep": "function scr_keep()\n{\n    copy = spot;\n}",
+                "gml_GlobalScript_scr_spot": "function scr_spot()\n{\n    return spot;\n}"}
+        for how in ("copy = spot;", "var row = spot;\ncopy = row;", "scr_keep();", "copy = scr_spot();",
+                    "for (copy = spot; copy > 640; copy -= 640)\n{\n}"):
+            for step, fixed in (("x = copy;", True), ("copy = 4;\nx = copy;", False), ("x = other_row;", False)):
+                with self.subTest(how=how, step=step):
+                    t, _, unsafe = self.rules({**keep, "gml_Object_obj_a_Draw_0": "spot = camerax();\n" + how,
+                                               "gml_Object_obj_a_Step_0": step})
+                    self.assertEqual("dro_cam_s()" in t["gml_Object_obj_a_Draw_0"], fixed)
+                    self.assertEqual(dict(unsafe), {})
+        reads = {"gml_GlobalScript_scr_read": "function scr_read()\n{\n    x = copy;\n}"}
+        for name, how, other in (
+                ("a script in a variable", "hold();", {"Create_0": "hold = scr_keep;", "Step_0": "x = copy;"}),
+                ("through the instance", "self.scr_keep();", {"Step_0": "x = copy;"}),
+                ("the logic's script in a variable", "copy = spot;", {"Create_0": "hold = scr_read;", "Step_0": "hold();"}),
+                ("a variable that holds a method", "copy = see();", {
+                    "Create_0": "look = function()\n{\n    return spot;\n};\nsee = look;", "Step_0": "x = copy;"}),
+                ("a struct", "copy = \n{\n    left: spot\n};", {"Step_0": "x = copy.left;"}),
+                ("another object", "copy = spot;", {})):
+            with self.subTest(name):
+                texts = {**keep, **reads, "gml_Object_obj_a_Draw_0": "spot = camerax();\n" + how,
+                         "gml_Object_obj_z_Step_0": "" if other else "x = obj_a.copy;"}
+                texts.update({"gml_Object_obj_a_" + event: code for event, code in other.items()})
+                self.assertIn("dro_cam_s()", self.rules(texts)[0]["gml_Object_obj_a_Draw_0"])
+
+    def test_a_method_that_drawing_code_calls_can_carry_a_drawn_value(self):
+        # the Create event sets spot before the method's text, so the logic alone looks like it always sets it first
+        call = {"gml_GlobalScript_scr_go": "function scr_go()\n{\n    go();\n}"}
+        for does, step, fixed in (("x = spot;", "", True), ("global.g = spot;", "", True), ("copy = spot;", "x = copy;", True),
+                                  ("instance_create(spot, 0, obj_b);", "", True), ("draw_text(spot, 0, \"x\");", "", False)):
+            for how in ("go();", "self.go();", "scr_go();", "var v = go();"):
+                with self.subTest(does + " " + how):
+                    t, _, unsafe = self.rules({
+                        **call, "gml_Object_obj_a_Create_0": "spot = 0;\ngo = function()\n{\n    %s\n};" % does,
+                        "gml_Object_obj_a_Draw_0": "spot = camerax();\n" + how, "gml_Object_obj_a_Step_0": step})
+                    self.assertEqual("dro_cam_s()" in t["gml_Object_obj_a_Draw_0"], fixed)
+                    self.assertEqual(dict(unsafe), {})
+        # another object's method of the same name does not count
+        t, _, unsafe = self.rules({
+            "gml_Object_obj_a_Create_0": "spot = 0;\ngo = function()\n{\n    draw_text(spot, 0, \"x\");\n};",
+            "gml_Object_obj_b_Create_0": "spot = 0;\ngo = function()\n{\n    x = spot;\n};",
+            "gml_Object_obj_a_Draw_0": "spot = camerax();\ngo();", "gml_Object_obj_a_Step_0": "spot = 1;\nx = spot;"})
+        self.assertEqual((t["gml_Object_obj_a_Draw_0"], dict(unsafe)), ("spot = camerax();\ngo();", {}))
+
+    def test_an_increment_counts_like_an_assignment(self):
+        for text, listed in (
+                # the camera chooses the target
+                ("global.slot[floor(camerax() / 40)]++;", True), ("--global.slot[floor(camerax())];", True),
+                ("hits[floor(camerax())]++;", True), ("var i = floor(camerax());\nglobal.slot[i]--;", True),
+                ("var t = instance_nearest(camerax(), 0, obj_b);\nt.hp--;", True),
+                # the camera decides whether it runs, whatever its index looks like
+                ("if (camerax() > 5)\n{\n    global.flag[200 + other_row]++;\n}", True),
+                ("if (camerax() > 5)\n{\n    ++global.flag[200 + other_row];\n}", True),
+                ("if (camerax() > 5)\n{\n    global.m[? \"k\"]++;\n}", True),
+                ("if (camerax() > 5)\n{\n    obj_b.hp[other_row + 1]--;\n}", True),
+                ("if (camerax() > 5)\n{\n    scr_inc(3);\n}", True),
+                # neither does
+                ("global.flag[200 + other_row]++;\ndraw_text(camerax(), 0, \"x\");", False),
+                ("if (camerax() > 5)\n{\n    var i = 0;\n    i++;\n}", False),
+                ("var i = floor(camerax());\ni++;\ndraw_text(i, 0, \"x\");", False),
+                # a name after the dot is no index
+                ("var row = floor(camerax());\nglobal.row++;\nobj_b.row = 1;", False),
+                ("var row = floor(camerax());\nglobal.slot[row].hp = 1;", True),
+                ("var row = instance_nearest(camerax(), 0, obj_b);\nrow.mate.hp = 1;", True)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({
+                    "gml_GlobalScript_scr_inc": "function scr_inc(arg0)\n{\n    global.flag[200 + arg0]++;\n}",
+                    "gml_Object_obj_a_Draw_0": text, "gml_Object_obj_a_Step_0": "x = hits[0];"})[2], listed)
+        # a global of the same name as a drawn variable keeps its own value
+        t, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "spot = camerax();",
+                                   "gml_Object_obj_a_Step_0": "global.spot++;\nother_row = spot;"})
+        self.assertEqual((t["gml_Object_obj_a_Draw_0"], dict(unsafe)), ("spot = camerax();", {}))
+
+    def test_a_literal_over_several_lines_counts_in_a_camera_branch(self):
+        start = "var s = \n{\n    k: 0\n};\nvar t = \n[\n    0\n];\n"
+        for text, listed in (("if (camerax() > 3)\n{\n    s = \n    {\n        k: 1\n    };\n}\nx = s.k;", True),
+                             ("if (camerax() > 3)\n{\n    t = \n    [\n        1\n    ];\n}\nx = t[0];", True),
+                             ("s = \n{\n    k: camerax()\n};\ns = \n{\n    k: s.k\n};\nx = s.k;", True),
+                             ("if (global.on)\n{\n    s = \n    {\n        k: 1\n    };\n}\nx = s.k + t[0];\n"
+                              "draw_text(camerax(), 0, \"x\");", False)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({"gml_Object_obj_a_Draw_0": start + text})[2], listed)
+
+    def test_a_write_to_what_a_call_gives_counts(self):
+        # Chapter 5 has lines like scr_afterimage().image_alpha = 0.2;
+        mark = {"gml_GlobalScript_scr_mark": "function scr_mark()\n{\n    if (camerax() > 0)\n    {\n        global.n = 1;\n    }\n"
+                                             "    return obj_b;\n}"}
+        for text, listed in (("instance_nearest(camerax(), 0, obj_b).hp = 0;", True),
+                             ("instance_nearest(camerax(), 0, obj_b).hp++;", True),
+                             ("--instance_nearest(camerax(), 0, obj_b).hp;", True),
+                             ("instance_find(obj_b, 0).hp = camerax();", True),
+                             ("instance_find(obj_b, 0).hp[2] += camerax();", True),
+                             ("scr_all()[floor(camerax())] = 1;", True),
+                             ("instance_find(obj_b, 0).pos = \n{\n    left: camerax()\n};", True),
+                             ("if (camerax() > 3)\n{\n    instance_find(obj_b, 0).hp = 0;\n}", True),
+                             ("scr_mark().hp = 0;", True),      # the script stores something itself
+                             ("instance_find(obj_b, 0).hp = 0;\ndraw_text(camerax(), 0, \"x\");", False),
+                             ("draw_text(camerax(), instance_find(obj_b, 0).hp, \"x\");", False)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({**mark, "gml_Object_obj_a_Draw_0": text})[2], listed)
+
+    def test_names_that_begin_like_a_keyword_are_names(self):
+        t, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "returnmode = camerax();",
+                                   "gml_Object_obj_a_Step_0": "x = returnmode;"})
+        self.assertIn("dro_cam_s()", t["gml_Object_obj_a_Draw_0"])
+        _, _, unsafe = self.rules({
+            "gml_Object_obj_a_Draw_0": "if (camerax() > 0)\n{\n    draw_text(0, 0, \"x\");\n}\nelsewhere = 1;",
+            "gml_Object_obj_a_Step_0": "x = elsewhere;"})
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_loop_runs_its_condition_as_often_as_the_camera_says(self):
+        count = {"gml_GlobalScript_scr_count": "function scr_count()\n{\n    global.n += 1;\n    return global.n;\n}"}
+        body = "\n{\n    draw_text(0, 0, \"x\");\n}"
+        for text, listed in (
+                ("while (scr_count() < camerax())" + body, True),
+                ("for (var i = 0; i < (camerax() + scr_count()); i++)" + body, True),
+                ("for (var i = 0; i < camerax(); i += scr_count())" + body, True),
+                ("do" + body + "\nuntil (scr_count() > camerax());", True),
+                ("do\n{\n    if (camerax() > 5)\n    {\n        break;\n    }\n}\nuntil (scr_count() > 3);", True),
+                # these run it once, whatever the camera says
+                ("for (var i = scr_count(); i < camerax(); i++)" + body, False),
+                ("repeat (scr_count() + camerax())" + body, False), ("if (scr_count() > camerax())" + body, False),
+                ("do" + body + "\nuntil (scr_count() > 3);", False)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({**count, "gml_Object_obj_a_Draw_0": text})[2], listed)
+
+    def test_a_struct_or_an_array_over_several_lines_can_hold_a_camera_value(self):
+        view = {"gml_GlobalScript_scr_view": "function scr_view()\n{\n    return \n    {\n        left: camerax()\n    };\n}"}
+        for draw, step, listed in (
+                ("global.view = \n{\n    left: camerax(),\n    top: 0\n};", "", True),
+                ("view = {\n    left: camerax()\n};", "x = view.left;", True),
+                ("view = [\n    camerax()\n];", "x = view[0];", True),
+                ("global.view = scr_view();", "", True),
+                ("var rows = [];\nrows[0] = \n{\n    left: camerax()\n};\nglobal.view = rows;", "", True),
+                ("view = {\n    left: camerax()\n};\ndraw_text(view.left, 0, \"x\");", "y = other_row;", False),
+                ("global.view = \n{\n    left: 0\n};\ndraw_text(camerax(), 0, \"x\");", "", False)):
+            with self.subTest(draw):
+                t, _, unsafe = self.rules({**view, "gml_Object_obj_a_Draw_0": draw, "gml_Object_obj_a_Step_0": step})
+                self.assertEqual("obj_a" in unsafe or "dro_cam_s()" in t["gml_Object_obj_a_Draw_0"], listed)
+        # logic that builds the struct from what it held reads it
+        t, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "view = camerax();",
+                                   "gml_Object_obj_a_Step_0": "view = \n{\n    left: view\n};\nx = view.left;"})
+        self.assertIn("dro_cam_s()", t["gml_Object_obj_a_Draw_0"])
+
+    def test_a_call_inside_a_struct_or_an_array_over_several_lines_counts(self):
+        for text, listed in (("var box = {\n    made: instance_create(camerax(), 0, obj_b)\n};", True),
+                             ("var box = [\n    instance_create(camerax(), 0, obj_b)\n];", True),
+                             ("var box = {\n    left: max(camerax(), 0)\n};\ndraw_text(box.left, 0, \"x\");", False)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({"gml_Object_obj_a_Draw_0": text})[2], listed)
+        make = "var box = {\n%smade: instance_create(0, 0, obj_b)\n%s};"
+        for draw in ("if (camerax() > 0)\n{\n    " + make % (" " * 8, " " * 4) + "\n}",
+                     "if (camerax() > 0)\n{\n    scr_make();\n}"):
+            with self.subTest(draw):
+                self.assertIn("obj_a", self.rules({
+                    "gml_GlobalScript_scr_make": "function scr_make()\n{\n    " + make % (" " * 8, " " * 4) + "\n}",
+                    "gml_Object_obj_a_Draw_0": draw})[2])
+
+    def test_the_later_rounds_of_a_loop_count(self):
+        def loop(head, *lines, end=""):
+            return head + "\n{\n" + "\n".join("    " + line for line in lines) + "\n}\n" + end
+        rows, out = "for (var i = 0; i < 3; i++)", ("{", "    break;", "}")
+        for text, listed in (
+                # the value of one round is there in the next one
+                ("var v = 0;\n" + loop(rows, "x = v;", "v = camerax();"), True),
+                ("var v = 0;\n" + loop("while (v < 10)", "x += 1;", "v += camerax();"), True),
+                (loop(rows, "var v = 0;", "x = v;", "v = camerax();"), False),
+                ("var v = 0;\n" + loop(rows, "v = camerax();", "if (global.a)", "{", "    continue;", "}", "v = 0;",
+                                       end="x = v;"), True),
+                ("var v = 0;\n" + loop(rows, "x = v;", "v = camerax();", end="y = 1;"), True),
+                ("var v = 0;\n" + loop("repeat (3)", "x = v;", "v = camerax();"), True),
+                ("var v = 0;\n" + loop("with (obj_b)", "other.x = v;", "v = camerax();"), True),
+                # the camera decides how many rounds there are
+                (loop(rows, "x += 1;", "if (camerax() > i)", *out), True),
+                (loop(rows, "x += 1;", "if (camerax() > i)", "{", "    exit;", "}"), True),
+                (loop("do", "x += 1;", end="until (x > camerax());"), True),
+                (loop(rows, "x += 1;", "for (var j = 0; j < 3; j++)", "{", "    if (camerax() > j)", "    {",
+                      "        exit;", "    }", "}"), True),
+                (loop(rows, "x += 1;", "sort = function()", "{", "    if (camerax() > 0)", "    {", "        exit;",
+                      "    }", "};"), False),
+                (loop(rows, "x += 1;", "if (camerax() > i)", "{", "    continue;", "}"), False),
+                (loop(rows, "x += 1;", "if (camerax() > i)", "{", "    switch (i)", "    {", "        case 1:",
+                      "            break;", "    }", "}"), False),
+                (loop("do", "x += 1;", "draw_text(camerax(), 0, 0);", end="until (x > 5);"), False),
+                # a loop that can end early may not reach the line that gives the variable a new value
+                ("var v = camerax();\n" + loop("do", "if (global.a)", *out, "v = 0;", end="until (true);\nx = v;"), True)):
+            with self.subTest(text):
+                self.assertEqual("obj_a" in self.rules({"gml_Object_obj_a_Draw_0": text})[2], listed)
+
     def test_a_local_reassigned_in_a_branch_keeps_its_camera_value(self):
         _, _, unsafe = self.rules({"gml_Object_obj_par_Draw_76":
                                    "var cx = camerax();\nif (instance_exists(obj_cam))\n{\n    cx = obj_cam.x;\n}\nx = cx * 0.5;"})
@@ -440,6 +776,12 @@ class CameraRules(unittest.TestCase):
         for line in ("script_execute(scr_left);", "script_execute(scr_left, 1);"):
             _, _, unsafe = self.rules(dict(scr, gml_Object_obj_se_Draw_0=line))
             self.assertIn("obj_se", unsafe, line)
+
+    def test_a_script_run_with_an_array_of_arguments_is_read_like_a_call(self):
+        script = {"gml_GlobalScript_scr_edge": "function scr_edge()\n{\n    return camerax();\n}"}
+        for text in ("x = script_execute_ext(scr_edge, [0]);", "x = method_call(scr_edge, [0]);"):
+            with self.subTest(text):
+                self.assertIn("obj_a", self.rules({**script, "gml_Object_obj_a_Draw_0": text})[2])
 
     def test_a_script_execute_over_several_lines_keeps_the_line_numbers(self):
         # the patcher fixes lines by their numbers: one line fewer in the analysis's copy would wrap the line above
