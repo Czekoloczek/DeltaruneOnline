@@ -139,8 +139,7 @@ The shared simulation moves a heart *D* frames after its owner pressed the keys.
   from obj_heart's End Step with the reported bullet as `other`; the `instance_place` checks for hearts 2 and
   3 return the reported bullet. Instance numbers match on every machine because the simulation is identical.
 - Frames sent without delay carry no `LAG_BIT` and keep the game's own collisions, since there the shared
-  position already is what the owner sees. The one exception is a hit that waited because the delay just shrank to 0:
-  its frame carries the bit, or the game would ignore the hit. Purple/mode 7 and other special hit code stay shared too.
+  position already is what the owner sees. Purple/mode 7 and other special hit code stay shared too.
 - The hooks are all or nothing. Hits may only follow the owner's view if the owner's heart is drawn there, so
   the patcher also leaves them off when obj_heart has no Draw event, or its Draw contains `exit` or `return`
   (which would skip the call that puts the shared position back). It then prints why after "own SOUL hooks",
@@ -192,8 +191,9 @@ late (issue #14). It is solved the same way: a press counts where its player saw
 - **Missed bolts.** The game gives a bolt up when it is 5 frames past the target. A press may still be on its way
   then, so a bolt goes only when the oldest input of all players can no longer hit it (`dronline_press_late`). It is
   invisible by then, so the only change on the screen is that the attack starts up to *D* frames later.
-- **A changing delay.** When the delay shrinks, two samples go out as one. An event with bit 29 then gives way to the later
-  one (`assign` in `drnet.c`), so the frame of a press, or a hit, is never lost; `native/test_merge.sh` checks this.
+- **A changing delay.** When the delay shrinks, two samples go out as one, and a frame has room for one event. So the
+  delay waits for a frame without a hit or a press before it shrinks (`update_delay` in `drnet.c`): what gives way is
+  only a frame number, to a newer one, a press or a hit. `native/test_merge.sh` checks this.
   When it grows, one sample fills several frames and only the first carries the frame number. In each further one the
   input is a frame older, so a bolt is not given up while a press may still be on its way.
 - Without a delay, offline, in solo and in replays the age is 0 and the bar works as in the game.
@@ -286,8 +286,9 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
     types, with no function of more than 4 arguments taking a string (the pitfalls below). Every option the GML
     passes to `drnet_option` is one `drnet.c` knows, and every `dronline.ini` key the GML reads is in
     `config/dronline.ini.example` and in the settings comment of `gml/scr_dronline.gml`.
-- `sh native/build.sh && sh native/test_merge.sh`: puts made-up samples and events into frames while the delay jumps
-  up and down, and fails if a hit or a FIGHT bar press gets lost or comes with the wrong frame number.
+- `sh native/build.sh && sh native/test_merge.sh`: puts made-up samples and events into frames while a made-up ping
+  moves the delay up and down, and fails if a button, a hit or a FIGHT bar press gets lost, or if a press comes with
+  the wrong frame number.
 - `sh native/test_pair.sh [lag_ms] [frames] [players] [late_s]`: runs `test_drnet.exe` as a
   host and its clients and fails unless every side ends with the same checksum of all received input and no
   desync, and uses the host's session flags (the host asks for 5, the clients for 0). With `late_s`, the last client starts that many seconds after the others. On Linux it uses Wine

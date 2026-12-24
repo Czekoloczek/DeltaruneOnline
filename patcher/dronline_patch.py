@@ -230,9 +230,17 @@ def immortal_hooks(texts):
 FIGHT_DRAW = "gml_Object_obj_attackpress_Draw_0"
 FIGHT_CHECKS = ("scr_boltcheck", "scr_boltcheck_onebutton")
 FIGHT_BUTTON_RX = re.compile(r"\bbutton([123])_p\(\s*(\d*)\s*\)")
+FIGHT_ANY_BUTTON_RX = re.compile(r"\bbutton\d*_p\b")
 FIGHT_MISS_RX = re.compile(r"\(\s*boltframe\[i\]\s*-\s*boltx\s*\)(?=\s*<\s*-\s*\d)")
 BOLTX_RX = re.compile(r"(?<![.\w])boltx\b")
 BOLTX_WRITE_RX = re.compile(r"(?<![.\w])boltx\s*(?:[-+*/]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*boltx\b")
+
+
+def _under_pressed(draw, pos):
+    """Is the call at `pos` the first thing under an `if` whose condition has a marked button check?"""
+    start = max((m.end() for m in re.finditer(r"\bif\s*(?=\()", draw[:pos])), default=-1)
+    end = _close(draw, start) if start >= 0 else -1
+    return 0 <= end < pos and "dronline_pressed(" in draw[start:end] and draw[end + 1:pos].strip() in ("", "{")
 
 
 def fight_hooks(texts):
@@ -253,10 +261,15 @@ def fight_hooks(texts):
     for n in checks:
         if not BOLTX_RX.search(texts[n]) or BOLTX_WRITE_RX.search(texts[n]):
             return "off, unexpected " + n
-    # button1_p(0..2) is player 1..3 (without an argument player 1); button2_p() and button3_p() are player 1's too
+    # button1_p(0..2) is player 1..3 (without an argument player 1); button2_p() and button3_p() are player 1's too.
+    # A press found in another way (button1_p(k + 1), or a variable) would be judged without its age, so each check has
+    # to be one of these calls, and each look for a bolt has to come right under an `if` with one.
+    found = len(FIGHT_ANY_BUTTON_RX.findall(draw))
     draw, buttons = FIGHT_BUTTON_RX.subn(lambda m: f"dronline_pressed({int(m.group(2) or 0) + 1}, {m.group(0)})", draw)
-    if not buttons or re.search(r"\bdronline_pressed\((?![123],)", draw):
+    if not buttons or buttons != found or re.search(r"\bdronline_pressed\((?![123],)", draw):
         return "off, unexpected button checks in the bar's Draw"
+    if not all(_under_pressed(draw, m.start()) for m in call_rx.finditer(draw)):
+        return "off, a bolt check in the bar's Draw is not right under a button check"
     draw = FIGHT_MISS_RX.sub("(boltframe[i] - (boltx - dronline_press_late()))", draw)
     texts[FIGHT_DRAW] = draw
     for n in checks:

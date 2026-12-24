@@ -361,6 +361,11 @@ class FightHooks(unittest.TestCase):
             self.assertEqual(t["gml_GlobalScript_" + n], (CHECK % n).replace("boltx", "(boltx - dronline_press_age())"), n)
         self.assertEqual(t["gml_Object_obj_other_Step_0"], fight_texts()["gml_Object_obj_other_Step_0"])
 
+    def test_braces(self):
+        code = "if (button1_p(1) && (global.char[1] != 0))\n{\n    scr_boltcheck(1);\n}\n"
+        t = fight_texts(**{dp.FIGHT_DRAW: BAR + code})
+        self.assertEqual(dp.fight_hooks(t), "5 button checks, a press counts where its player saw the bolt")
+
     def assert_off(self, **over):
         t = fight_texts(**over)
         before = copy.deepcopy(t)
@@ -376,6 +381,18 @@ class FightHooks(unittest.TestCase):
         # a button of an unknown player, or none
         self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button1_p(2)", "button1_p(3)")})
         self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button", "key")})
+        # one check among the known ones that gives its player in another way, or is no plain call
+        for check in ("button1_p(1 + 1)", "button1_p(k)", "button1_p(scr_who(1))", "button2_p(1, 0)", "button4_p()",
+                      "script_execute(button1_p, 1)"):
+            with self.subTest(check):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + "if (" + check + ")\n    scr_boltcheck(1);\n"})
+        # a look for a bolt whose press comes from somewhere else, or that is not right under its button check
+        for code in ("if (input_pressed(4))\n    scr_boltcheck(1);\n", "scr_boltcheck(1);\n",
+                     "var a = button1_p();\nvar b = button1_p(2);\nif (a)\n    scr_boltcheck(0);\nif (b)\n    scr_boltcheck(2);\n",
+                     "if (button1_p())\n    x = 1;\nscr_boltcheck(1);\n",
+                     "if (button1_p())\n    x = 1;\nelse\n    scr_boltcheck(1);\n"):
+            with self.subTest(code):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + code})
         # a script that moves the bolts itself, or does not look at them
         self.assert_off(gml_GlobalScript_scr_boltcheck=CHECK % "scr_boltcheck" + "boltx += 1;\n")
         self.assert_off(gml_GlobalScript_scr_boltcheck="function scr_boltcheck()\n{\n}\n")

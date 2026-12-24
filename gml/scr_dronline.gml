@@ -1506,8 +1506,7 @@ function dronline_draw_video_note()
 // owner sees it: the owner's machine checks the collision and sends the bullet's instance number with its
 // input, and every machine applies that hit in the same frame through the game's own hit code.
 // Frames sent without delay (LAG_BIT clear) keep the game's normal collisions: there the shared
-// position already is what the owner sees. Only a hit that waited because the delay just shrank to 0
-// goes out in such a frame, and then it carries the bit (assign in drnet.c). Hooks in obj_heart come from the patcher (dro_heart_* below it).
+// position already is what the owner sees. Hooks in obj_heart come from the patcher (dro_heart_* below it).
 
 function dronline_ownhit_mode()
 {
@@ -1571,8 +1570,8 @@ function dronline_heart_endstep()
 // input can no longer hit it. The hooks in the game's scripts come from the patcher (fight_hooks).
 //
 // The event: bit 29 = only the frame number, bit 30 = the frame of a press, bits 0-19 = the frame. Instance numbers
-// (hits) stay far below. drnet.dll knows bit 29: when the delay shrinks, two samples go out as one, and an event with
-// that bit gives way to the later one, so the frame of a press (or a hit) is never lost to it.
+// (hits) stay far below. drnet.dll knows bit 29: when the delay shrinks, two samples go out as one with one event, so
+// it shrinks only in a frame whose event is none or has that bit, and the frame of a press (or a hit) is never lost.
 function dronline_press_event(mine)
 {
     var fresh = (mine & 112) & ~global.dro_press_bits;   // confirm, cancel, menu: the bar has a one-player mode with all three
