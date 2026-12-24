@@ -7,7 +7,8 @@ tools/agent_client.py and through plain sockets.
 
   solo    one game: state, input and its exact effect, ids, every kind of refused command, the limits, clear,
           a second connection, input that ends with its connection, a browser's HTTP request, the command line,
-          the port closed and opened again as at a chapter change, tools/deepseek_player.py with its fake model
+          the port closed and opened again as at a chapter change, tools/deepseek_player.py with its fake model;
+          and a second game with the worst timing for an agent that connects again right after closing
   long    a game whose state is 300 KB: long replies arrive whole, and an agent that stops reading is dropped
   online  host and client in lockstep, an agent on each: "done" comes only when the delayed input was applied,
           and both sides see the same; once with a fixed delay, once with an automatic delay that grows and
@@ -20,6 +21,8 @@ builds the real state is not part of this: it needs the game. Used by tools/veri
 """
 import json
 import os
+import re
+import select
 import shutil
 import socket
 import subprocess
@@ -68,14 +71,14 @@ def runner():
 class Game:
     """test_agent.exe, under Wine or natively."""
 
-    def __init__(self, tmp, mode, port, fps=100, pad=0, delay=-1, lag=0, wave=0):
+    def __init__(self, tmp, mode, port, fps=100, pad=0, delay=-1, lag=0, wave=0, late=0):
         stage = os.path.join(tmp, "bin")
         cmd, env = runner()
         cmd = cmd + [os.path.join(stage, "test_agent.exe")]
         self.name = "%s game" % mode
         self.log = os.path.join(tmp, "%s-%d.txt" % (mode, port))
         self.out = open(self.log, "wb")
-        self.proc = subprocess.Popen(cmd + [mode, str(port), str(fps), str(pad), str(delay), str(lag), str(wave)],
+        self.proc = subprocess.Popen(cmd + [mode, str(port), str(fps), str(pad), str(delay), str(lag), str(wave), str(late)],
                                      cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT)
         games.append(self)
 
@@ -438,6 +441,34 @@ def solo(tmp):
     quit_game(port, game)
 
 
+def reconnect(tmp):
+    # The game's side of the sockets gets the worst timing on purpose (late_select and slow_close in test_agent.c).
+    port = free_port()
+    game = Game(tmp, "solo", port, fps=200, late=1)
+    connect(game, port).close()
+    for i in range(10):
+        r = Raw(port)       # refused with "another agent is connected" if the game missed the last close
+        r.state()
+        if i % 3:
+            r.send({"cmd": "state"})                    # 1: closed with a command the game has not read yet
+        if i % 3 == 2:
+            select.select([r.sock], [], [], 10)         # 2: closed with a reply nobody read, which sends a reset
+        r.close()
+    first, second = Raw(port), Raw(port)
+    first.state()
+    reply = second.read()
+    check(isinstance(reply, dict) and "another agent" in reply.get("error", ""), "a second agent is still refused", reply)
+    check(second.read() is None, "and closed")
+    first.state()
+    second.close()
+    first.close()
+    print("  ok: a new connection right after the last one is welcome, a second one at the same time is not")
+    test_chapter_change(port, game)
+    quit_game(port, game)
+    late = re.search(r"late rounds: (\d+)", game.output())
+    check(late and int(late.group(1)) > 0, "the worst timing was never there, so this tested nothing", game.output())
+
+
 # ---- long replies ----
 
 def long_replies(tmp):
@@ -578,7 +609,9 @@ def main(argv):
             shutil.copy2(os.path.join(BUILD, name), os.path.join(stage, name))
         with open(os.path.join(stage, "data.win"), "wb") as f:
             f.write(b"DELTARUNE_AGENT_TEST_DATA\n")
-        runs = [("solo", "one game", lambda: solo(tmp)), ("long", "long replies", lambda: long_replies(tmp)),
+        runs = [("solo", "one game", lambda: solo(tmp)),
+                ("solo", "connecting again with the worst timing", lambda: reconnect(tmp)),
+                ("long", "long replies", lambda: long_replies(tmp)),
                 ("online", "host and client, delay 3", lambda: online(tmp, 3, 0)),
                 ("online", "host and client, automatic delay, 60 ms test latency that comes and goes", lambda: online(tmp, -1, 60))]
         for key, title, run in runs:

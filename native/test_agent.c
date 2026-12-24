@@ -1,10 +1,11 @@
 /*
  * A stand-in for the game, to test the Agent API of drnet.dll without the game (native/test_agent.py drives it).
- *   test_agent solo <agent_port> [fps] [pad]
- *   test_agent host|client <agent_port> [fps] [pad] [delay] [lag_ms] [wave]     (2 players; the host is player 1)
+ *   test_agent solo <agent_port> [fps] [pad] [delay] [lag_ms] [wave] [late]     (delay, lag_ms and wave do nothing)
+ *   test_agent host|client <agent_port> [fps] [pad] [delay] [lag_ms] [wave] [late]     (2 players; the host is player 1)
  * agent_port 0 = this side has no agent. pad adds that many bytes to the state, to test long replies. delay -1
  * (default) = automatic; lag_ms adds test latency to every packet this side sends. wave 1: the latency is there
- * only in the first 3 of every 10 seconds, so an automatic delay keeps growing and shrinking.
+ * only in the first 3 of every 10 seconds, so an automatic delay keeps growing and shrinking. late 1: the DLL gets
+ * the worst timing for an agent that closes its connection and connects again at once (see late_select).
  *
  * Every frame it calls the DLL the way gml/scr_dronline.gml does (dronline_step): drnet_agent_frame, and
  * drnet_agent_state with the state when asked; drnet_agent_bits for the local input; online, drnet_exchange. Then
@@ -39,6 +40,57 @@ static double now_ms(void)
     return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
 
+/* What a busy computer does now and then, every time: select() reports the agent's new connection, but not yet that
+ * the old one is closed, and the DLL needs a while for every socket it closes. */
+typedef int (WINAPI *f_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+typedef int (WINAPI *f_close)(SOCKET);
+typedef int (WINAPI *f_sockopt)(SOCKET, int, int, char *, int *);
+static f_select real_select;
+static f_close real_close;
+static f_sockopt sockopt;
+static volatile LONG late_rounds;           /* how often late_select kept something back */
+
+static int WINAPI late_select(int n, fd_set *r, fd_set *w, fd_set *e, const struct timeval *t)
+{
+    u_int i;
+    Sleep(30);                              /* long enough for a close and a connect */
+    n = real_select(n, r, w, e, t);
+    for (i = 0; n > 1 && r->fd_count > 1 && i < r->fd_count; i++) {
+        BOOL listens = FALSE; int len = sizeof(listens);
+        if (sockopt(r->fd_array[i], SOL_SOCKET, SO_ACCEPTCONN, (char *)&listens, &len) != 0 || !listens) continue;
+        r->fd_array[0] = r->fd_array[i];
+        n -= r->fd_count - 1; r->fd_count = 1;
+        InterlockedIncrement(&late_rounds);
+    }
+    return n;
+}
+
+static int WINAPI slow_close(SOCKET s)
+{
+    int r = real_close(s);
+    Sleep(50);
+    return r;
+}
+
+/* Makes the DLL call `to` instead of that Winsock function, through its import table. Returns the real one. */
+static void *replace_import(HMODULE dll, const char *name, void *to)
+{
+    char *b = (char *)dll;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(b + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    void *real = (void *)GetProcAddress(GetModuleHandleA("ws2_32.dll"), name);
+    for (; real && d->Name; d++) {
+        void **f = (void **)(b + d->FirstThunk);
+        for (; *f; f++) {
+            DWORD old;
+            if (*f != real || !VirtualProtect(f, sizeof(*f), PAGE_READWRITE, &old)) continue;
+            *f = to;
+            return real;
+        }
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode; int agent_port, fps, pad, online, players, me, f, p, n, wave, quit = 0, grown = 0, shrunk = 0;
@@ -51,7 +103,7 @@ int main(int argc, char **argv)
     f_start start; f_str set_host, agent_state; f_sd option; f_d connect, agent_start; f_dd exchange;
     f_v delay, stop, agent_frame, agent_bits, agent_stop; f_s status;
 
-    if (argc < 3) { printf("usage: %s solo|host|client agent_port [fps] [pad] [delay] [lag_ms] [wave]\n", argv[0]); return 2; }
+    if (argc < 3) { printf("usage: %s solo|host|client agent_port [fps] [pad] [delay] [lag_ms] [wave] [late]\n", argv[0]); return 2; }
     mode = argv[1]; agent_port = atoi(argv[2]);
     fps = argc > 3 ? atoi(argv[3]) : 30; pad = argc > 4 ? atoi(argv[4]) : 0;
     dly = argc > 5 ? atof(argv[5]) : -1; lag = argc > 6 ? atof(argv[6]) : 0; wave = argc > 7 ? atoi(argv[7]) : 0;
@@ -80,6 +132,12 @@ int main(int argc, char **argv)
     agent_bits = (f_v)GetProcAddress(h, "drnet_agent_bits");
     agent_stop = (f_v)GetProcAddress(h, "drnet_agent_stop");
     if (!agent_start || !agent_frame || !agent_state || !agent_bits || !agent_stop) { printf("drnet.dll has no Agent API\n"); return 1; }
+    if (argc > 8 && atoi(argv[8])) {
+        real_select = (f_select)replace_import(h, "select", (void *)late_select);
+        real_close = (f_close)replace_import(h, "closesocket", (void *)slow_close);
+        sockopt = (f_sockopt)GetProcAddress(GetModuleHandleA("ws2_32.dll"), "getsockopt");
+        if (!real_select || !real_close || !sockopt) { printf("cannot replace select and closesocket\n"); return 1; }
+    }
 
     /* the order of dronline_init: the agent's listener first, then the network */
     if (agent_port > 0 && !agent_start(agent_port)) { printf("agent start failed on port %d\n", agent_port); return 1; }
@@ -133,6 +191,7 @@ int main(int argc, char **argv)
         used = now_ms() - tf;
         if (used < 1000.0 / fps) Sleep((DWORD)(1000.0 / fps - used + 0.5));
     }
+    if (real_select) printf("late rounds: %ld\n", (long)late_rounds);
     printf("%s done: %d frames, player %d at %ld %ld\n", mode, f, me, x[me], y[me]);
     if (online) stop();
     return 0;
