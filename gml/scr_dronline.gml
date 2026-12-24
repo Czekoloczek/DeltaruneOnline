@@ -127,6 +127,11 @@ function dronline_init()
     global.dro_msg = "";
     global.dro_lagf = array_create(4, 0);
     global.dro_hit = array_create(4, 0);
+    global.dro_press_bits = 0;          // FIGHT bar (dronline_press_event): this player's buttons in the last frame
+    global.dro_press_age = array_create(4, 0);  // how many frames old each player's input is when it is applied
+    global.dro_press_by = 1;            // whose press the game is handling, and in which frame (dronline_pressed)
+    global.dro_press_at = -1;
+    global.dro_obj_press = asset_get_index("obj_attackpress");
     global.dro_vid_state = 0;           // virtual video clock (dro_video_open): 0 closed, 2 playing, 3 paused
     global.dro_vid_since = 0;           // the frame since when it plays
     global.dro_vid_played = 0;          // frames played before that (pauses do not count)
@@ -447,7 +452,9 @@ function dronline_step()
     {
         // the script and the recording count exchanged frames, so waiting for the others does not use them up
         mine = dronline_script_frame(mine);
-        drnet_set_aux(dronline_detect_hit());
+        var _press = dronline_press_event(mine);
+        var _hit = dronline_detect_hit();
+        drnet_set_aux((_hit > 0) ? _hit : _press);
         var _all = drnet_exchange(global.dro_netframe, mine);
         global.dro_netframe++;
         if (_all < 0)
@@ -475,7 +482,7 @@ function dronline_step()
             _all = floor(_all / 65536);
             global.dro_bits[p] = raw & 2047;
             global.dro_lagf[p] = (raw >> 11) & 1;
-            global.dro_hit[p] = (p <= global.dro_players) ? drnet_aux(p) : 0;
+            dronline_take_event(p, (p <= global.dro_players) ? drnet_aux(p) : 0);
         }
     }
     dronline_apply_bits();
@@ -1499,7 +1506,8 @@ function dronline_draw_video_note()
 // owner sees it: the owner's machine checks the collision and sends the bullet's instance number with its
 // input, and every machine applies that hit in the same frame through the game's own hit code.
 // Frames sent without delay (LAG_BIT clear) keep the game's normal collisions: there the shared
-// position already is what the owner sees. Hooks in obj_heart come from the patcher (dro_heart_* below it).
+// position already is what the owner sees. Only a hit that waited because the delay just shrank to 0
+// goes out in such a frame, and then it carries the bit (assign in drnet.c). Hooks in obj_heart come from the patcher (dro_heart_* below it).
 
 function dronline_ownhit_mode()
 {
@@ -1552,6 +1560,82 @@ function dronline_heart_endstep()
     var b = dronline_hit_bullet(1);
     if (b != noone)
         dro_heart_collide_p1(b);
+}
+
+// ---- FIGHT bar: a press counts where its player saw the bolt (issue #14) ----
+// With an input delay of D frames a press reaches the shared simulation D frames after its player pressed, and by
+// then the bolts on the bar are D frames further. So while the bar is there, every machine sends the number of the
+// frame its input was read in (as the event that otherwise carries a hit, drnet_set_aux), and everybody gets the age
+// of each player's input from it: the same number on every machine. The game then judges a press with the bar's
+// position of that many frames ago, which is what the player saw, and lets a bolt go as missed only when the oldest
+// input can no longer hit it. The hooks in the game's scripts come from the patcher (fight_hooks).
+//
+// The event: bit 29 = only the frame number, bit 30 = the frame of a press, bits 0-19 = the frame. Instance numbers
+// (hits) stay far below. drnet.dll knows bit 29: when the delay shrinks, two samples go out as one, and an event with
+// that bit gives way to the later one, so the frame of a press (or a hit) is never lost to it.
+function dronline_press_event(mine)
+{
+    var fresh = (mine & 112) & ~global.dro_press_bits;   // confirm, cancel, menu: the bar has a one-player mode with all three
+    global.dro_press_bits = mine;
+    if (global.dro_obj_press < 0 || !instance_exists(global.dro_obj_press))
+        return 0;
+    return ((fresh != 0) ? 1073741824 : 536870912) + (global.dro_netframe mod 1048576);
+}
+
+// Player p's event of the frame applied now: a hit (an instance number) or the frame its input was read in.
+// A frame without either is one frame older than the last: the delay just grew and the sample before is repeated, or
+// the bar has just appeared and the first inputs are from before it, when no bolt is near the target yet.
+function dronline_take_event(p, a)
+{
+    if (a < 536870912)
+    {
+        global.dro_hit[p] = a;
+        if (global.dro_lagf[p] && global.dro_obj_press >= 0 && instance_exists(global.dro_obj_press))
+            global.dro_press_age[p] = min(global.dro_press_age[p] + 1, 60);
+        else
+            global.dro_press_age[p] = 0;
+        return;
+    }
+    global.dro_hit[p] = 0;
+    global.dro_press_age[p] = clamp((global.dro_netframe - 1 - (a mod 1048576) + 1048576) mod 1048576, 0, 60);
+}
+
+// Around each button check of the bar (patcher): passes the answer on and remembers whose press it is.
+function dronline_pressed(p, v)
+{
+    if (v)
+    {
+        global.dro_press_by = p;
+        global.dro_press_at = dronline_ready() ? global.dro_frame : -1;
+        if (dronline_ready() && global.dro_net && global.dro_debug && variable_instance_exists(id, "boltframe"))
+        {
+            // per bolt: frames from the target, where the player saw it and where it is now
+            var line = "";
+            for (var b = 0; b < bolttotal; b++)
+                line += " " + string(boltchar[b]) + (boltalive[b] ? ":" : " gone:") + string(boltframe[b] - boltx + dronline_press_age()) + "/" + string(boltframe[b] - boltx);
+            drnet_log("fight bar: frame " + string(global.dro_frame) + " player " + string(p) + " press " + string(dronline_press_age()) + " frames old, bolts" + line);
+        }
+    }
+    return v;
+}
+
+// How many frames ago the player whose press is being judged saw the bar. 0 offline and without a delay.
+function dronline_press_age()
+{
+    if (!dronline_ready() || !global.dro_net || global.dro_connecting || global.dro_press_at != global.dro_frame)
+        return 0;
+    return global.dro_press_age[global.dro_press_by];
+}
+
+// The oldest input of all players: a bolt can still be hit until it is out of reach for that one.
+function dronline_press_late()
+{
+    if (!dronline_ready() || !global.dro_net || global.dro_connecting)
+        return 0;
+    var late = 0;
+    for (var p = 1; p <= global.dro_players && p <= 3; p++)
+        late = max(late, global.dro_press_age[p]);
+    return late;
 }
 
 // Before sending this frame's input: did a bullet touch my heart where I saw it in the last frame?

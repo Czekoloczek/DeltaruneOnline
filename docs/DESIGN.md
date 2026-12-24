@@ -139,7 +139,8 @@ The shared simulation moves a heart *D* frames after its owner pressed the keys.
   from obj_heart's End Step with the reported bullet as `other`; the `instance_place` checks for hearts 2 and
   3 return the reported bullet. Instance numbers match on every machine because the simulation is identical.
 - Frames sent without delay carry no `LAG_BIT` and keep the game's own collisions, since there the shared
-  position already is what the owner sees. Purple/mode 7 and other special hit code stay shared too.
+  position already is what the owner sees. The one exception is a hit that waited because the delay just shrank to 0:
+  its frame carries the bit, or the game would ignore the hit. Purple/mode 7 and other special hit code stay shared too.
 - The hooks are all or nothing. Hits may only follow the owner's view if the owner's heart is drawn there, so
   the patcher also leaves them off when obj_heart has no Draw event, or its Draw contains `exit` or `return`
   (which would skip the call that puts the shared position back). It then prints why after "own SOUL hooks",
@@ -174,6 +175,31 @@ Not covered yet: the heart shards after a death (plain obj_marker instances with
 state), obj_dashpath (the mod draws it at heart 1 for every player) and the mod's outline in obj_fusebomb_big
 (also always at heart 1). The patcher prints how many calls it changed per object after "other players' SOULs
 drawn faint".
+
+## FIGHT bar
+
+The timing bar has the same problem as the SOUL: a press reaches the shared simulation *D* frames after its player
+pressed, and by then the bolts are *D* frames further, so at 80 ms ping a perfect press counted as one or two frames
+late (issue #14). It is solved the same way: a press counts where its player saw the bolt, on every machine.
+
+- **What is sent.** While the bar (`obj_attackpress`) is there, every machine sends the number of the frame its input
+  was read in, as the event that otherwise carries a hit (`drnet_set_aux`; the packets do not change). An instance number is
+  far below bit 29; bit 29 marks a frame number, bit 30 the frame of a press. When a frame's input is applied, everybody
+  gets its age from it (`dronline_take_event`), the same number on every machine.
+- **How it is judged.** The patcher marks whose button each check in the bar's Draw reads (`dronline_pressed`), and
+  the two scripts that look for a bolt near the target use the bar's position of that many frames ago
+  (`dronline_press_age`). The burst appears there too.
+- **Missed bolts.** The game gives a bolt up when it is 5 frames past the target. A press may still be on its way
+  then, so a bolt goes only when the oldest input of all players can no longer hit it (`dronline_press_late`). It is
+  invisible by then, so the only change on the screen is that the attack starts up to *D* frames later.
+- **A changing delay.** When the delay shrinks, two samples go out as one. An event with bit 29 then gives way to the later
+  one (`assign` in `drnet.c`), so the frame of a press, or a hit, is never lost; `native/test_merge.sh` checks this.
+  When it grows, one sample fills several frames and only the first carries the frame number. In each further one the
+  input is a frame older, so a bolt is not given up while a press may still be on its way.
+- Without a delay, offline, in solo and in replays the age is 0 and the bar works as in the game.
+
+The hooks are all or nothing (`fight_hooks`); the patcher prints them after "FIGHT bar hooks". What stays delayed: the
+player sees the burst *D* frames after the press.
 
 ## Immortal SOUL (test aid)
 
@@ -260,7 +286,9 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
     types, with no function of more than 4 arguments taking a string (the pitfalls below). Every option the GML
     passes to `drnet_option` is one `drnet.c` knows, and every `dronline.ini` key the GML reads is in
     `config/dronline.ini.example` and in the settings comment of `gml/scr_dronline.gml`.
-- `sh native/build.sh && sh native/test_pair.sh [lag_ms] [frames] [players] [late_s]`: runs `test_drnet.exe` as a
+- `sh native/build.sh && sh native/test_merge.sh`: puts made-up samples and events into frames while the delay jumps
+  up and down, and fails if a hit or a FIGHT bar press gets lost or comes with the wrong frame number.
+- `sh native/test_pair.sh [lag_ms] [frames] [players] [late_s]`: runs `test_drnet.exe` as a
   host and its clients and fails unless every side ends with the same checksum of all received input and no
   desync, and uses the host's session flags (the host asks for 5, the clients for 0). With `late_s`, the last client starts that many seconds after the others. On Linux it uses Wine
   (`WINE=…/GE-Proton…/files/bin/wine` tests Proton's Wine), on Windows (Git Bash, `CC=gcc`) it runs natively. CI

@@ -45,7 +45,8 @@
  *   drnet_session()                                               -> the host's session flags once connected
  *                                                                    (the host's own on the host, from WELCOME on
  *                                                                    a client), -1 before
- *   drnet_set_aux(value)                                          -> 1 (event sent with the next input, e.g. a hit)
+ *   drnet_set_aux(value)                                          -> 1 (event sent with the next input, e.g. a hit;
+ *                                                                    one with bit 29 gives way to a later one)
  *   drnet_exchange(frame, my_bits)                                -> bits of all players for `frame`
  *                                                                    (p1 | p2 << 16 | p3 << 32), -1 on timeout,
  *                                                                    -2 when a player whose input is missing left
@@ -96,6 +97,7 @@
 #define MAXP 3
 #define RING 512
 #define WINDOW 16
+#define AUX_TICK 0x20000000u   /* an event that only tells the frame its input was read in (assign) */
 #define HRING 64
 #define MAGIC 0x44524F4E /* "DRON" */
 #define PROTO 5   /* 4: data.win SHA-256 in HELLO and REJECT; 5: session flags in WELCOME */
@@ -1120,12 +1122,17 @@ EXPORT double drnet_set_aux(double value)
 /* Puts the local sample of frame f into every frame it now covers (none, one, or several). */
 static void assign(int32_t f, uint16_t bits)
 {
-    int first = 1; int32_t from = next_target;
+    int first = 1, hit; int32_t from = next_target;
     held_bits |= bits & ~LAG_BIT;
-    if (next_aux && !held_aux) held_aux = next_aux;
+    /* When two samples go out as one, the first event stays, unless it only tells the frame number (AUX_TICK): a hit
+       or a press right after it must not get lost, and without one the newer frame number is the right one. */
+    if (next_aux && (!held_aux || (held_aux & AUX_TICK))) held_aux = next_aux;
     next_aux = 0;
+    /* The game takes a hit only from a frame with LAG_BIT. One that was held back because the delay shrank to 0 goes out
+       without a delay, and it was still seen in a view ahead of the shared one, so it carries the bit too. */
+    hit = held_aux && held_aux < AUX_TICK;
     while (next_target <= f + delay) {
-        put_input(me, next_target, (uint16_t)(held_bits | (next_target > f ? LAG_BIT : 0)), first ? held_aux : 0);
+        put_input(me, next_target, (uint16_t)(held_bits | (next_target > f || (first && hit) ? LAG_BIT : 0)), first ? held_aux : 0);
         next_target++;
         first = 0;
     }

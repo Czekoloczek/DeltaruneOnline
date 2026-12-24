@@ -222,6 +222,48 @@ def immortal_hooks(texts):
            + ", ".join(sorted(e[len("gml_GlobalScript_"):] for e in guards)) + " ----\n"
            "function dro_immortal_hooked()\n{\n    return true;\n}\n")
     return gen, f"guards in {len(guards) - 1} damage scripts and scr_gameover"
+
+
+# FIGHT bar (issue #14, see "FIGHT bar" in scr_dronline.gml): a press counts where its player saw the bolt. The bar's
+# Draw moves the bolts, checks the players' buttons and calls one of two scripts that look for a bolt near the target.
+# The hooks tell the scripts whose press it is, and let them judge it with the bar's position from that player's view.
+FIGHT_DRAW = "gml_Object_obj_attackpress_Draw_0"
+FIGHT_CHECKS = ("scr_boltcheck", "scr_boltcheck_onebutton")
+FIGHT_BUTTON_RX = re.compile(r"\bbutton([123])_p\(\s*(\d*)\s*\)")
+FIGHT_MISS_RX = re.compile(r"\(\s*boltframe\[i\]\s*-\s*boltx\s*\)(?=\s*<\s*-\s*\d)")
+BOLTX_RX = re.compile(r"(?<![.\w])boltx\b")
+BOLTX_WRITE_RX = re.compile(r"(?<![.\w])boltx\s*(?:[-+*/]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*boltx\b")
+
+
+def fight_hooks(texts):
+    """Rewrites the FIGHT bar's entries in `texts` (name -> code) and returns a note. Everything or nothing: a press
+    judged in the player's view needs the bolts to stay hittable as long, and the other way round."""
+    checks = ["gml_GlobalScript_" + n for n in FIGHT_CHECKS]
+    if FIGHT_DRAW not in texts or any(n not in texts for n in checks):
+        return "off, the entries of the bar are missing"
+    draw = texts[FIGHT_DRAW]
+    call_rx = re.compile(r"\b(?:" + "|".join(FIGHT_CHECKS) + r")\s*\(")
+    others = sorted(n for n, t in texts.items() if n != FIGHT_DRAW and n not in checks and call_rx.search(t))
+    if others:
+        return "off, the bolt check is also called from " + ", ".join(others)
+    if not call_rx.search(draw):
+        return "off, the bar's Draw does not call the bolt check"
+    if len(FIGHT_MISS_RX.findall(draw)) != 1:
+        return "off, no single check for a missed bolt in the bar's Draw"
+    for n in checks:
+        if not BOLTX_RX.search(texts[n]) or BOLTX_WRITE_RX.search(texts[n]):
+            return "off, unexpected " + n
+    # button1_p(0..2) is player 1..3 (without an argument player 1); button2_p() and button3_p() are player 1's too
+    draw, buttons = FIGHT_BUTTON_RX.subn(lambda m: f"dronline_pressed({int(m.group(2) or 0) + 1}, {m.group(0)})", draw)
+    if not buttons or re.search(r"\bdronline_pressed\((?![123],)", draw):
+        return "off, unexpected button checks in the bar's Draw"
+    draw = FIGHT_MISS_RX.sub("(boltframe[i] - (boltx - dronline_press_late()))", draw)
+    texts[FIGHT_DRAW] = draw
+    for n in checks:
+        texts[n] = BOLTX_RX.sub("(boltx - dronline_press_age())", texts[n])
+    return f"{buttons} button checks, a press counts where its player saw the bolt"
+
+
 # Other players' SOULs drawn faint (other_souls in dronline.ini, see "other players' SOULs" in scr_dronline.gml).
 # Drawing only: the alpha argument of every call that draws a SOUL is multiplied by a factor that is 1 offline, in
 # solo and for the local player's own heart. No statement is added, removed or reordered, so the game state stays
@@ -542,6 +584,7 @@ def patch(a, work):
         calls += n
     heart_gml, heart_note = heart_hooks(texts)
     immortal_gml, immortal_note = immortal_hooks(texts)
+    fight_note = fight_hooks(texts)
     soul_note = soul_alpha(texts)
     for name, new in texts.items():
         if new != srcs[name]:
@@ -554,6 +597,7 @@ def patch(a, work):
     print(f"    {calls} calls in {files} code entries, + obj_time hooks, + {MODULE_NAME}")
     print(f"    own SOUL hooks: {heart_note}")
     print(f"    immortal SOUL hooks: {immortal_note}")
+    print(f"    FIGHT bar hooks: {fight_note}")
     print(f"    other players' SOULs drawn faint: {soul_note}")
 
     print("3/4 compiling")
@@ -581,6 +625,8 @@ def main():
     a = ap.parse_args()
     if not os.path.isfile(a.dll):
         raise SystemExit("drnet.dll not found: build it with native/build.sh or pass --dll")
+    # UndertaleModTool only finds out that the folder is missing after all the work is done
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 
     work = a.work or tempfile.mkdtemp(prefix="dronline_")
     try:
