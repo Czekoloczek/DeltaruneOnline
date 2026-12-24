@@ -120,6 +120,31 @@ class RewriteRules(unittest.TestCase):
         self.check("if (!audio_is_playing(s)) audio_stop_all();",
                    "if (!dro_audio_is_playing(s)) dro_audio_stop_all();", 2)
 
+    def test_audio_length(self):
+        self.check("t = audio_sound_length(snd) * 3;", "t = dro_audio_length(snd) * 3;", 1)
+
+    def test_video(self):
+        self.check('video_open("vid/a.mp4"); if (video_get_status() == 2) video_pause();',
+                   'dro_video_open("vid/a.mp4"); if (dro_video_get_status() == 2) dro_video_pause();', 3)
+        self.check("p = video_get_position() / video_get_duration(); video_resume(); video_close();",
+                   "p = dro_video_get_position() / dro_video_get_duration(); dro_video_resume(); dro_video_close();", 4)
+        # handed over without a call, and what only draws or concerns this PC alone
+        self.check("scr_script_delayed(video_resume, 90);", "scr_script_delayed(dro_video_resume, 90);", 1)
+        src = "d = video_draw(); f = video_get_format(); video_enable_loop(false); my_video_resume = 1; x = a.video_resume;"
+        self.check(src, src, 0)
+        self.check('s = "video_resume"; // video_resume', 's = "video_resume"; // video_resume', 0)
+
+    def test_async_type_only(self):
+        self.check('var t = ds_map_find_value(async_load, "type");', "var t = dro_async_type();", 1)
+        for src in ('ds_map_find_value(async_load, "event_type")', 'ds_map_find_value(async_load, "id")',
+                    'ds_map_find_value(other_map, "type")'):
+            self.check(src, src, 0)
+
+    def test_video_ini_value_where_it_is_used(self):
+        self.check("if (scr_get_video_ini_value() == 1)", "if (dro_video_ini_value() == 1)", 1)
+        src = "function scr_get_video_ini_value()\n{\n    return 1;\n}\nscr_set_video_ini_value(0);"
+        self.check(src, src, 0)
+
     def test_player_amount_only(self):
         self.check('readval = ini_read_real("PLAYER_AMOUNT", "1", -1);',
                    'readval = dro_ini_player_amount("PLAYER_AMOUNT", "1", -1);', 1)
@@ -133,7 +158,9 @@ class RewriteRules(unittest.TestCase):
 
     def test_idempotent(self):
         src = ("if (keyboard_check_pressed(vk_up) || mouse_check_button(mb_left)) { randomize(); audio_play_sound(a, 1, 0); }\n"
-               'x = mouse_x + mouse_y; t = current_time + delta_time; n = ini_read_real("PLAYER_AMOUNT", "1", -1);')
+               'x = mouse_x + mouse_y; t = current_time + delta_time; n = ini_read_real("PLAYER_AMOUNT", "1", -1);\n'
+               'video_open(f); scr_script_delayed(video_resume, 90); e = ds_map_find_value(async_load, "type"); '
+               "v = scr_get_video_ini_value();")
         once, _ = dp.rewrite(src)
         twice, n = dp.rewrite(once)
         self.assertEqual(once, twice)

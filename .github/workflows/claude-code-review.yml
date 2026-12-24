@@ -33,6 +33,14 @@ jobs:
       issues: write
       id-token: write
       actions: read          # odczyt wyników CI przy recenzji (bez tego 403)
+    env:
+      # Najmocniejszy dozwolony model to Sonnet 5.6 (limit kosztów). Samo --model nie wystarcza:
+      # wtyczka code-review uruchamia podagentów z modelem `opus` (szukanie i sprawdzanie błędów).
+      # Tu aliasy mocniejszych modeli wskazują Sonneta; `haiku` zostaje dla jej tanich kroków.
+      LIMIT_MODELI: >-
+        {"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-sonnet-5-6",
+                 "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-sonnet-5-6",
+                 "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6"}}
 
     steps:
       # Commit PR-a, a nie próbne scalenie z main: testy i pliki czytane przez przegląd odpowiadają
@@ -57,16 +65,16 @@ jobs:
           persist-credentials: false
 
       # Model i effort przeglądu wybiera podagent (krok „Podagent wybiera model i effort”).
-      # Ten krok liczy tylko ZAPASOWY wybór, użyty gdy podagent nic nie zwróci. Rdzeń
-      # (gml/, native/, patcher/) to miejsce, gdzie rodzą się rozjazdy, więc tam idzie Opus;
-      # reszta dostaje Sonneta, a effort rośnie z rozmiarem zmian:
+      # Ten krok liczy tylko ZAPASOWY wybór, użyty gdy podagent nic nie zwróci. Model jest zawsze
+      # ten sam (patrz LIMIT_MODELI), a effort rośnie z ryzykiem: rdzeń (gml/, native/, patcher/)
+      # to miejsce, gdzie rodzą się rozjazdy, więc dostaje wyższy niż reszta:
       #
       #   autor / zakres                  model              effort
-      #   Dependabot                      claude-sonnet-5-5  medium
-      #   rdzeń, > 400 zmienionych linii  claude-opus-5-5    xhigh
-      #   rdzeń                           claude-opus-5-5    high
-      #   reszta, > 300 linii             claude-sonnet-5-5  medium
-      #   reszta                          claude-sonnet-5-5  low
+      #   Dependabot                      claude-sonnet-5-6  medium
+      #   rdzeń, > 400 zmienionych linii  claude-sonnet-5-6  xhigh
+      #   rdzeń                           claude-sonnet-5-6  high
+      #   reszta, > 300 linii             claude-sonnet-5-6  medium
+      #   reszta                          claude-sonnet-5-6  low
       - name: Zapasowy wybór modelu i effort
         id: zapas
         env:
@@ -85,20 +93,38 @@ jobs:
           core="$(grep -cE '^(gml|native|patcher)/' <<< "$files" || true)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
-            model=claude-sonnet-5-5; effort=medium; why="podbicie od Dependabota"
+            model=claude-sonnet-5-6; effort=medium; why="podbicie od Dependabota"
           elif [ "$core" -gt 0 ] && [ "$lines" -gt 400 ]; then
-            model=claude-opus-5-5; effort=xhigh; why="duża zmiana rdzenia"
+            model=claude-sonnet-5-6; effort=xhigh; why="duża zmiana rdzenia"
           elif [ "$core" -gt 0 ]; then
-            model=claude-opus-5-5; effort=high; why="zmiana rdzenia"
+            model=claude-sonnet-5-6; effort=high; why="zmiana rdzenia"
           elif [ "$lines" -gt 300 ]; then
-            model=claude-sonnet-5-5; effort=medium; why="duża zmiana poza rdzeniem"
+            model=claude-sonnet-5-6; effort=medium; why="duża zmiana poza rdzeniem"
           else
-            model=claude-sonnet-5-5; effort=low; why="mała zmiana poza rdzeniem"
+            model=claude-sonnet-5-6; effort=low; why="mała zmiana poza rdzeniem"
           fi
           echo "model=$model" >> "$GITHUB_OUTPUT"
           echo "effort=$effort" >> "$GITHUB_OUTPUT"
           echo "why=$why: $lines linii, plików rdzenia: $core" >> "$GITHUB_OUTPUT"
           echo "core=$core" >> "$GITHUB_OUTPUT"
+
+      # Dokumentacja każe używać Sonneta 5.6 z Claude Code 2.1.354 lub nowszym, a akcja nawet
+      # w wersji 1.0.298 instaluje 2.1.345. Dlatego instalujemy go tutaj, tym samym instalatorem co
+      # akcja, i podajemy jej ścieżkę. Dependabot tej wersji nie podbije: gdy akcja sama zainstaluje
+      # 2.1.354 lub nowszą, usuń ten krok i oba `path_to_claude_code_executable`.
+      - name: Claude Code z obsługą Sonneta 5.6
+        id: claude
+        shell: bash
+        env:
+          WERSJA: 2.1.354
+        run: |
+          # Limit obejmuje całą próbę, bo program pobiera instalator, a nie ten curl.
+          for proba in 1 2 3; do
+            if timeout -k 10 180 bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash -s -- "$WERSJA"'; then break; fi
+            sleep 5
+          done
+          "$HOME/.local/bin/claude" --version     # bez programu krok (i job) kończy się na czerwono
+          echo "path=$HOME/.local/bin/claude" >> "$GITHUB_OUTPUT"
 
       # Krótki przebieg Claude przed przeglądem: patrzy na PR i sam decyduje, jakim modelem
       # i z jakim effort go przejrzeć. Zwraca JSON (--json-schema -> structured_output).
@@ -107,9 +133,11 @@ jobs:
       - name: Podagent wybiera model i effort
         id: podagent
         continue-on-error: true
-        uses: anthropics/claude-code-action@v1.0.286
+        uses: anthropics/claude-code-action@v1.0.295
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          path_to_claude_code_executable: ${{ steps.claude.outputs.path }}
+          settings: ${{ env.LIMIT_MODELI }}
           allowed_bots: 'dependabot[bot]'
           github_token: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && github.token || '' }}
           prompt: |
@@ -134,16 +162,14 @@ jobs:
                 przy których przegląd nie ma czego głęboko analizować: literówki, komentarze,
                 opisy, przykładowe pliki ustawień, podbicie wersji akcji bez zmiany sposobu
                 jej użycia. Nigdy przy zmianach w gml/, native/ ani patcher/;
-              - claude-sonnet-5-5: szybszy, wystarcza do dokumentacji, narzędzi, prostych
-                i mechanicznych zmian;
-              - claude-opus-5-5: dokładniejszy; zmiany logiki lockstepu, synchronizacji,
-                wątków, kodu wstawianego do gry,
+              - claude-sonnet-5-6: do wszystkiego innego; najmocniejszy dozwolony model,
             - effort: low, medium, high albo xhigh. Wyższy przy zmianach dużych, subtelnych
-              albo z ryzykiem rozjazdu; niski przy drobnych i oczywistych.
+              albo z ryzykiem rozjazdu (logika lockstepu, synchronizacja, wątki, kod wstawiany
+              do gry); niski przy dokumentacji oraz zmianach drobnych i oczywistych.
             Wybierz najtańsze połączenie, które da rzetelny przegląd. W `reason` napisz jednym
             zdaniem, dlaczego.
           claude_args: |
-            --model claude-sonnet-5-5 --effort low --max-turns 8 --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*)" --json-schema '{"type":"object","properties":{"model":{"type":"string","enum":["claude-haiku-5-5","claude-sonnet-5-5","claude-opus-5-5"]},"effort":{"type":"string","enum":["low","medium","high","xhigh"]},"reason":{"type":"string"}},"required":["model","effort","reason"],"additionalProperties":false}'
+            --model claude-sonnet-5-6 --effort low --max-turns 8 --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*)" --json-schema '{"type":"object","properties":{"model":{"type":"string","enum":["claude-haiku-5-5","claude-sonnet-5-6"]},"effort":{"type":"string","enum":["low","medium","high","xhigh"]},"reason":{"type":"string"}},"required":["model","effort","reason"],"additionalProperties":false}'
 
       # Wybór podagenta przechodzi przez listę dozwolonych wartości, zanim trafi do claude_args
       # przeglądu (to tekst od modelu czytającego PR). Uzasadnienie idzie tylko do podsumowania.
@@ -165,17 +191,17 @@ jobs:
           model="$(jq -r '.model // empty' <<< "$OUT" 2>/dev/null || true)"
           effort="$(jq -r '.effort // empty' <<< "$OUT" 2>/dev/null || true)"
           reason="$(jq -r '.reason // empty' <<< "$OUT" 2>/dev/null || true)"
-          case "$model" in claude-haiku-5-5|claude-sonnet-5-5|claude-opus-5-5) ;; *) model="" ;; esac
+          case "$model" in claude-haiku-5-5|claude-sonnet-5-6) ;; *) model="" ;; esac
           case "$effort" in low|medium|high|xhigh) ;; *) effort="" ;; esac
           if [ -n "$model" ] && [ -n "$effort" ]; then
             src="podagent: $reason"
             if [ "$model" = claude-haiku-5-5 ]; then
               now="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha || true)"
               if [ "${CORE:-0}" -gt 0 ]; then
-                model=claude-sonnet-5-5
+                model=claude-sonnet-5-6
                 src="$src (Haiku odrzucony: PR dotyka rdzenia, plików: $CORE)"
               elif [ -z "$now" ] || [ "$now" != "$COUNTED_SHA" ]; then
-                model=claude-sonnet-5-5
+                model=claude-sonnet-5-6
                 src="$src (Haiku odrzucony: PR zmienił się po policzeniu plików)"
               fi
             fi
@@ -187,9 +213,11 @@ jobs:
           echo "Przegląd: $model, effort $effort. Źródło: $src" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run Claude Code Review
-        uses: anthropics/claude-code-action@v1.0.286
+        uses: anthropics/claude-code-action@v1.0.295
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          path_to_claude_code_executable: ${{ steps.claude.outputs.path }}
+          settings: ${{ env.LIMIT_MODELI }}
           # Akcja domyślnie odrzuca boty; Dependabota wpuszczamy jawnie.
           allowed_bots: 'dependabot[bot]'
           # PR-y Dependabota zmieniają ten plik (podbijają w nim akcje), a token aplikacji Claude

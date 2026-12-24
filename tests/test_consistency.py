@@ -67,6 +67,7 @@ class PatcherTargetsExist(unittest.TestCase):
     def test_rewrite_targets_are_defined(self):
         targets = {re.match(r"(\w+)\(", repl).group(1) for _, repl in dp.RULES}
         targets |= {re.match(r"(\w+)\(", repl).group(1) for repl in dp.VAR_RULES.values()}
+        targets |= {repl for _, repl in dp.REF_RULES}
         missing = sorted(t for t in targets if t not in GML_FUNCS)
         self.assertEqual(missing, [], "rewrite rules point at functions missing from gml/scr_dronline.gml")
         for var, repl in dp.VAR_RULES.items():
@@ -98,11 +99,14 @@ RETURNS_VALUE = {
     "mouse_wheel_down", "window_mouse_get_x", "window_mouse_get_y", "device_mouse_x", "device_mouse_y",
     "device_mouse_x_to_gui", "device_mouse_y_to_gui",
     "device_mouse_check_button", "device_mouse_check_button_pressed", "device_mouse_check_button_released",
+    "audio_sound_length", "video_get_status", "video_get_position", "video_get_duration",
+    "ds_map_find_value",            # only ds_map_find_value(async_load, "type")
+    "scr_get_video_ini_value",      # the game's own script
 }
 RETURNS_NOTHING = {
     "keyboard_clear", "io_clear", "game_change", "game_restart", "audio_sound_set_track_position",
     "audio_sound_pitch", "audio_pause_sound", "audio_resume_sound", "audio_stop_sound", "audio_stop_all",
-    "audio_pause_all", "audio_resume_all",
+    "audio_pause_all", "audio_resume_all", "video_open", "video_close", "video_pause", "video_resume",
 }
 
 
@@ -179,6 +183,19 @@ class ReturnValues(unittest.TestCase):
         session = step.find("drnet_session()", wait)
         self.assertGreater(session, wait, "dronline_step must read drnet_session() after dronline_wait() is done")
         self.assertIn("global.dro_immortal =", step[session:], "the host's flags must set global.dro_immortal")
+
+    def test_the_video_ends_in_the_same_frame_everywhere(self):
+        # The end of the video must come from the lockstep clock on every machine: never from the runner's own
+        # video_end, and also where the video never started (Proton), so the start is sent before the end.
+        self.assertIn("dronline_video_step();", gml_body("dronline_step"))
+        step = gml_body("dronline_video_step")
+        self.assertLess(step.index('"video_start"'), step.index('"video_end"'))
+        self.assertIn("event_perform(ev_other, ev_async_social)", step)
+        for real in ("video_get_status", "video_get_position", "video_get_duration", "async_load"):
+            self.assertNotRegex(step, r"\b" + real + r"\b", "the end of the video must not depend on this PC's player")
+        event = gml_body("dro_async_type")
+        online = event[event.index("if (!dronline_ready())"):]
+        self.assertRegex(online, r'if \(t == "video_end"\)\s*\{[^}]*return "";')
 
 
 class ExtensionMatchesDll(unittest.TestCase):

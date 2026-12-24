@@ -3,9 +3,10 @@
 
 Takes a chapter data.win that the user already has (DELTARUNE + Local Multiplayer mod applied),
 decompiles it with UndertaleModTool CLI, rewrites every keyboard/gamepad/mouse read to the dro_* virtual
-input functions, hooks the lockstep driver into obj_time (plus the own SOUL hooks in obj_heart and the immortal SOUL
-guards in the damage scripts, both used only when dronline.ini asks), draws the other players' SOULs faint (drawing
-only, other_souls in dronline.ini) and compiles the result into a new data.win.
+input functions and the reads of audio, video and clock state to their lockstep stand-ins, hooks the lockstep
+driver into obj_time (plus the own SOUL hooks in obj_heart and the immortal SOUL guards in the damage scripts, both
+used only when dronline.ini asks), draws the other players' SOULs faint (drawing only, other_souls in dronline.ini)
+and compiles the result into a new data.win.
 Nothing from the game or the mod is stored in this repository: all edits are rules applied locally.
 
 Usage:
@@ -86,8 +87,23 @@ RULES = [
     (r"\baudio_stop_all\(\s*\)", "dro_audio_stop_all()"),
     (r"\baudio_pause_all\(\s*\)", "dro_audio_pause_all()"),
     (r"\baudio_resume_all\(\s*\)", "dro_audio_resume_all()"),
+    (r"\baudio_sound_length\(", "dro_audio_length("),
+    # video: its start, its end and its position come from each PC's own player, and under Proton it never starts
+    # -> virtual video clock. (video_draw and video_get_format only draw, so they stay.)
+    (r"\bvideo_open\(", "dro_video_open("),
+    (r"\bvideo_close\(", "dro_video_close("),
+    (r"\bvideo_pause\(", "dro_video_pause("),
+    (r"\bvideo_resume\(", "dro_video_resume("),
+    (r"\bvideo_get_status\(", "dro_video_get_status("),
+    (r"\bvideo_get_position\(", "dro_video_get_position("),
+    (r"\bvideo_get_duration\(", "dro_video_get_duration("),
+    (r"\bds_map_find_value\(\s*async_load\s*,\s*\"type\"\s*\)", "dro_async_type()"),
+    # not where the game defines it
+    (r"\bscr_get_video_ini_value(?<!function scr_get_video_ini_value)\(\s*\)", "dro_video_ini_value()"),
 ]
 RULES = [(re.compile(a), b) for a, b in RULES]
+# Engine functions that the game also hands over without calling them: scr_script_delayed(video_resume, 90).
+REF_RULES = [(re.compile(r"\bvideo_resume\b(?!\s*\()"), "dro_video_resume")]
 
 # Built-in read-only variables rewritten outside strings, comments, field access and assignments: online,
 # mouse_x/mouse_y give the same off-screen cursor on every PC, and current_time (ms) and delta_time (us) use the
@@ -492,7 +508,7 @@ def _rewrite_rule(rx, repl, text):
 
 def rewrite(text):
     total = 0
-    for rx, repl in RULES:
+    for rx, repl in RULES + REF_RULES:
         text, n = _rewrite_rule(rx, repl, text)
         total += n
 
