@@ -127,6 +127,14 @@ function dronline_init()
     global.dro_msg = "";
     global.dro_lagf = array_create(4, 0);
     global.dro_hit = array_create(4, 0);
+    global.dro_vid_state = 0;           // virtual video clock (dro_video_open): 0 closed, 2 playing, 3 paused
+    global.dro_vid_since = 0;           // the frame since when it plays
+    global.dro_vid_played = 0;          // frames played before that (pauses do not count)
+    global.dro_vid_len = 0;             // length in frames
+    global.dro_vid_opened = 0;          // the frame the game opened it in
+    global.dro_vid_owner = noone;       // the instance that opened it and gets its events
+    global.dro_vid_event = "";          // the event being sent to it (dronline_video_step)
+    global.dro_vid_shown = false;       // this PC's own player reported that the video started
     global.dro_px = 0;
     global.dro_py = 0;
     global.dro_swap = 0;
@@ -473,6 +481,7 @@ function dronline_step()
     dronline_apply_bits();
     if (global.dro_net && (global.dro_frame % 300) == 0 && global.dro_frame > 0)
         drnet_log("frame " + string(global.dro_frame) + " room " + room_get_name(room) + " desync " + string(global.dro_desync) + " ping " + string(round(drnet_ping())) + " delay " + string(drnet_delay()) + " wait " + string_format(drnet_wait(), 1, 1));
+    dronline_video_step();
     // Game End closes the hash log, and DELTARUNE fires Game End when it restarts itself at chapter start. The
     // game goes on, but dronline_init runs only once per process, so the log is opened again here; otherwise
     // record and replay would both stop at the chapter start and compare_hashes.py would have little to check.
@@ -596,6 +605,7 @@ function dronline_draw()
         dronline_draw_waiting();
         return;
     }
+    dronline_draw_video_note();
     var txt = "ONLINE " + global.dro_mode;
     if (global.dro_net)
         txt += " | " + drnet_status();
@@ -1278,6 +1288,208 @@ function dro_audio_stop_all()
     audio_stop_all();
     if (dronline_ready())
         ds_map_clear(dro_aud_map());
+}
+
+// Replaces audio_sound_length (patcher). A sound instance that has ended is unknown to the audio device, and each
+// machine's device ends it at its own time, so online the length comes from the table above.
+function dro_audio_length(idx)
+{
+    if (dronline_ready() && ds_map_exists(dro_aud_map(), idx))
+    {
+        var e = ds_map_find_value(dro_aud_map(), idx);
+        return e[6];
+    }
+    return audio_sound_length(idx);
+}
+
+// ---- virtual video clock (issue #63) ----
+// Chapter 5 plays an intro video. The game leaves its room when the runner reports "video_end", and it counts frames
+// only while video_get_status() says that the video plays. Both come from each PC's own video player: the video starts
+// with a different latency everywhere, and where the player can't decode it (Proton) it never starts and never ends,
+// so the game waits forever. Online (and in solo/record/replay) the status, the position and the length come from the
+// lockstep frame counter, and the start and end events are sent in the same frame on every machine. The real video
+// still plays wherever it can; only its own end is ignored. Offline everything passes through to the real player.
+
+// Length in frames (30 per second). The files are part of the game, the same on every PC, but a PC that can't play
+// one can't tell its length either, so it stands here. A new video needs a line; until then it counts as 30 s.
+function dronline_video_length(_path)
+{
+    switch (filename_name(_path))
+    {
+        case "ch5_intro_en.mp4":
+        case "ch5_intro_jp.mp4":
+            return 910;     // 30.33 s
+    }
+    drnet_log("video " + _path + ": length not known (dronline_video_length), using 30 s");
+    return 900;
+}
+
+function dro_video_open(_path)
+{
+    video_open(_path);
+    if (!dronline_ready())
+        return;
+    global.dro_vid_state = 2;
+    global.dro_vid_since = global.dro_frame;
+    global.dro_vid_played = 0;
+    global.dro_vid_len = dronline_video_length(_path);
+    global.dro_vid_opened = global.dro_frame;
+    global.dro_vid_owner = id;
+    global.dro_vid_shown = false;
+    drnet_log("video " + _path + " opened at frame " + string(global.dro_frame));
+}
+
+function dro_video_close()
+{
+    video_close();
+    if (dronline_ready())
+        global.dro_vid_state = 0;
+}
+
+// Pause and resume reach the real player only where it is playing or paused: on a PC that can't play the video, or
+// is still loading it, there is nothing to pause.
+function dro_video_pause()
+{
+    if (!dronline_ready())
+    {
+        video_pause();
+        return;
+    }
+    if (video_get_status() == 2)
+        video_pause();
+    if (global.dro_vid_state == 2)
+    {
+        global.dro_vid_played = dronline_video_pos();
+        global.dro_vid_state = 3;
+    }
+}
+
+function dro_video_resume()
+{
+    if (!dronline_ready())
+    {
+        video_resume();
+        return;
+    }
+    if (video_get_status() == 3)
+        video_resume();
+    if (global.dro_vid_state == 3)
+    {
+        global.dro_vid_since = global.dro_frame;
+        global.dro_vid_state = 2;
+    }
+}
+
+// Frames played so far.
+function dronline_video_pos()
+{
+    if (global.dro_vid_state != 2)
+        return global.dro_vid_played;
+    return min(global.dro_vid_len, global.dro_vid_played + global.dro_frame - global.dro_vid_since);
+}
+
+function dro_video_get_status()
+{
+    if (!dronline_ready())
+        return video_get_status();
+    return global.dro_vid_state;
+}
+
+// Milliseconds, like the runner's own functions.
+function dro_video_get_position()
+{
+    if (!dronline_ready())
+        return video_get_position();
+    return dronline_video_pos() * (1000 / 30);
+}
+
+function dro_video_get_duration()
+{
+    if (!dronline_ready())
+        return video_get_duration();
+    return global.dro_vid_len * (1000 / 30);
+}
+
+// Replaces the read of the type of an asynchronous event (patcher). While dronline_video_step sends the start or the
+// end of the video there is no async_load, so the type comes from here. The real end is ignored online; the real start
+// goes through, because only drawing follows it (the game draws the video from then on).
+function dro_async_type()
+{
+    if (dronline_ready() && global.dro_vid_event != "")
+        return global.dro_vid_event;
+    var t = ds_map_find_value(async_load, "type");
+    if (!dronline_ready())
+        return t;
+    if (t == "video_end")
+    {
+        drnet_log("this PC's video ended at frame " + string(global.dro_frame) + ", the game goes on in step with the others");
+        return "";
+    }
+    if (t == "video_start" && global.dro_vid_state != 0 && !global.dro_vid_shown)   // it comes again after a pause
+    {
+        global.dro_vid_shown = true;
+        drnet_log("this PC shows the video from frame " + string(global.dro_frame));
+    }
+    return t;
+}
+
+// Once per frame (dronline_step): sends the end of the video in the same frame on every machine. The start goes first:
+// the game acts on the end only after a start, and on a PC that can't play the video there was none.
+function dronline_video_step()
+{
+    if (global.dro_vid_state != 2 || dronline_video_pos() < global.dro_vid_len)
+        return;
+    global.dro_vid_state = 0;
+    drnet_log("video over at frame " + string(global.dro_frame) + (global.dro_vid_shown ? "" : ", this PC could not show it"));
+    var _types = ["video_start", "video_end"];
+    for (var i = 0; i < 2; i++)
+    {
+        if (!instance_exists(global.dro_vid_owner))
+            break;
+        global.dro_vid_event = _types[i];
+        with (global.dro_vid_owner)
+            event_perform(ev_other, ev_async_social);
+    }
+    global.dro_vid_event = "";
+}
+
+// Replaces scr_get_video_ini_value (patcher): the game's own way around a video that did not finish last time. It reads
+// dr.ini on this PC and then asks "Skip the intro / Try and watch anyway", so the machines would go different ways
+// when only one of them has failed before. Online the video always ends, so nobody is asked.
+function dro_video_ini_value()
+{
+    if (!dronline_ready())
+        return scr_get_video_ini_value();
+    return 0;
+}
+
+// On a PC that can't show the video the screen would stay black until it is over: say why. Drawing only; the draw
+// settings it changes are put back.
+function dronline_draw_video_note()
+{
+    if (global.dro_vid_state == 0 || global.dro_vid_shown || global.dro_frame - global.dro_vid_opened < 60)
+        return;
+    var gw = display_get_gui_width();
+    var gh = display_get_gui_height();
+    var s = max(1, gw / 640);
+    var small = asset_get_index("fnt_main");
+    var old_font = draw_get_font();
+    var old_col = draw_get_color();
+    var old_alpha = draw_get_alpha();
+    var old_ha = draw_get_halign();
+    var old_va = draw_get_valign();
+    if (small >= 0 && font_exists(small))
+        draw_set_font(small);
+    draw_set_alpha(1);
+    draw_set_color(c_gray);
+    draw_set_halign(fa_center);
+    draw_set_valign(fa_top);
+    draw_text_ext_transformed(gw / 2, gh - 60 * s, "This PC can't play the video. The game goes on when it is over.", -1, 600, s, s, 0);
+    draw_set_font(old_font);
+    draw_set_color(old_col);
+    draw_set_alpha(old_alpha);
+    draw_set_halign(old_ha);
+    draw_set_valign(old_va);
 }
 
 // ---- own SOUL: the local player sees and dodges with their heart without input delay ----
