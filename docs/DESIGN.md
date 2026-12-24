@@ -58,7 +58,7 @@ last 16 frames, so a lost packet is covered by the next one. During the handshak
 refusing to start if `data.win` cannot be read — and the host rejects clients with a build, protocol or player-count
 mismatch (showing both SHA-256 hash prefixes on a `data.win` mismatch) while keeping the lobby open for valid peers
 so an incompatible or stray packet cannot abort a session. `WELCOME` carries the host's session flags (bit 0: immortal
-SOUL, below), and every machine applies the host's, so a setting that changes the game cannot differ between
+SOUL, below; bits 2 and 4 to 31: settings and hashes of the saves, see "Session start"), and every machine applies the host's, so a setting that changes the game cannot differ between
 players. All players must update `drnet.dll` together: mixing protocol 4 and protocol 5 peers is refused as a
 version mismatch, and mixing protocol 3 with a newer one can still hit the connection timeout on the protocol-3 side.
 State fingerprints are exchanged every 30 frames to detect desyncs.
@@ -220,11 +220,42 @@ Online the client used 98 % (main) and 101 % (now): it never waits in `drnet_exc
 because the host's input is always there first. The host waits 5–24 ms a frame for the client, and that wait now
 sleeps: host 69 % → 42 % (main thread 61 % → 34 %). drnet's own threads used 1 % or less before and 0 % now.
 
-Session start: all machines must start from the same files (save, `dr.ini`, key config) and the same seed.
-For now copy the host's save folder to the clients by hand; sending it automatically is planned. Two files in that
-folder change gameplay and are easy to forget when the transfer is automated:
+Session start: all machines must start from the same files (saves, `dr.ini`) and the same seed. The key config should
+be the same too; a difference only gives a warning.
+The host plays on its own files. **A client plays on a copy of its saves** in the folder `dronline_session` inside the
+save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so a session never writes to the client's own saves:
 
-- **`keyconfig_mod.ini`**, the Local Multiplayer settings: `SHARE_INV` (shared inventory), `EASIER_BOSS`,
+- The game opens files through six engine functions, 27 calls in Chapter 5 with the mod. The patcher turns them into
+  `dro_ini_open`, `dro_file_exists` and so on, and `dro_save_name` puts the folder in front of every name without a
+  path. The build stops when code can reach a file in another way (`file_check`), because a client could then write to
+  its own saves without a word. Chapters 1 to 4 pass the check too.
+- The first start makes the folder and copies the client's own saves and settings into it (`dronline_files_seed`). A
+  copy that was interrupted goes on at the next start (the file `dronline_session.seeding` marks it), and a file that
+  is in the folder already is never overwritten. Later sessions go on from the folder. If it can't be written, the game
+  says so and starts offline, on the own saves.
+- The host sends its gameplay settings, its language and short hashes of its seed, saves and key settings in the
+  session flags of WELCOME (`dronline_files_flags`). Before the first shared frame a client takes over the settings,
+  also in the folder's `keyconfig_mod.ini`. With another language it stores the host's and asks for a new start (the
+  texts are loaded before the connection exists). With another seed or other saves it closes and says what to do.
+  Other key settings only give a warning (log, and the status line for the first 30 s). They matter where dialogue or
+  a prompt names a key, where a prompt waits for any key, in the key settings menu, and in the rhythm game, which swaps
+  its buttons when confirm and cancel are swapped. Only `keyconfig_0.ini` to `keyconfig_2.ini` are compared.
+- The hash of the saves (13 bits: one in 8192 different saves passes) covers slots 0 to 5 of this chapter and the one
+  before, and `dr.ini` without the clock times of the saves, the slots of other chapters, the note whether the intro
+  video was watched, and `[VHS]`, which chapter 3 writes and chapter 5 never reads. The order of its lines does not count, because the engine turns it around with every write. The
+  seed is in this hash too: its own 4 bits are only there for a clear message, and one in 16 seeds would pass them.
+  `drnet.log` lists every file's hash.
+- A player who was a client can host the same co-op game with `saves=session`: the host then plays on the folder too,
+  and says so in bit 2, so that the message below names the right source.
+- Still by hand: when the saves differ, the client deletes `dr.ini` and all `filech*` in the folder and copies the
+  host's `dr.ini`, `filech*` and `keyconfig_*.ini` into it (from the host's save folder, or from its `dronline_session`
+  with `saves=session`). The folder is the client's only copy of the co-op progress, so it keeps a copy first when its
+  own is the newer one. Sending the files is the next step (issue #15).
+
+Two files change gameplay although they are not saves:
+
+- **`keyconfig_mod.ini`**, the Local Multiplayer settings: `SHARE_INV` (one invincibility timer after a hit
+  for all players instead of one each), `EASIER_BOSS`,
   `OLD_RHYTHM` (old rhythm game), `PREF_RALSEI`, `P2_FEATHER_INVERT` / `P3_FEATHER_INVERT`. Colours and
   controller numbers are local only. `PLAYER_AMOUNT` does not need copying: online, the player count comes from
   `players` in `dronline.ini`. It is set when the network starts, and the patcher turns the mod's reads of
@@ -253,9 +284,11 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
 - `python3 -m unittest discover -s tests -v` (standard library only):
   - `tests/test_patcher.py`: the rewrite rules (word boundaries, idempotence, only `PLAYER_AMOUNT` among the mod's
     settings), the obj_heart hooks and the immortal SOUL guards, including "all or nothing" when the game's
-    code looks different, and the faint SOULs of the other players (which heart a draw belongs to, nothing
-    but the alpha changes). The GML snippets are written for the tests and only imitate the game's code.
-  - `tests/test_consistency.py`: every function the patcher points the game at exists in `gml/scr_dronline.gml`,
+    code looks different, the faint SOULs of the other players (which heart a draw belongs to, nothing
+    but the alpha changes), and the session files (the build stops when code can reach a save without the module; the
+    chapter number). The GML snippets are written for the tests and only imitate the game's code.
+  - `tests/test_consistency.py`: a client's file functions all go through `dro_save_name`, and the host's settings
+    land in the right globals. Every function the patcher points the game at exists in `gml/scr_dronline.gml`,
     and every `drnet_*` call is exported by `native/drnet.c` and registered in `add_extension.csx` with the same
     types, with no function of more than 4 arguments taking a string (the pitfalls below). Every option the GML
     passes to `drnet_option` is one `drnet.c` knows, and every `dronline.ini` key the GML reads is in
@@ -293,7 +326,8 @@ On Windows both copies share one save folder (`%LOCALAPPDATA%\DELTARUNE`), so th
 `tools\local_test.bat "<game folder>"` creates `dronline_host.ini` and `dronline_client.ini` (client connects to
 127.0.0.1) and starts both copies; choose Chapter 5 in each window. Without the variable, or without the
 matching file, a copy uses `dronline.ini` and `drnet.log` as before. Windows passes environment variables on to
-child processes, so the role should survive the launcher's chapter change too.
+child processes, so the role should survive the launcher's chapter change too. The host saves into the shared folder,
+the client into `dronline_session_client`.
 
 ## Testing without a network: record and replay
 

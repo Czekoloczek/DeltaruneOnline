@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs a host and a client on one PC (Linux) to test online play without a second machine.
 # Each instance gets its own prefix with a copy of the same save folder and its own dronline.ini.
+# The client saves into the folder dronline_session inside its copy, as in a real session (docs/DESIGN.md).
 # Keyboard input goes to the focused window: focus the host window to play P1, the client window for P2.
 # The copied saves are switched to windowed mode, so both windows fit on one screen.
 #
@@ -34,6 +35,7 @@ start_one() {   # name mode player
         DST="$PFX/drive_c/users/$USER/AppData/Local/DELTARUNE"
     fi
     rm -rf "$DST"; mkdir -p "$DST"; cp -a "$SAVES"/. "$DST"/
+    rm -rf "$DST"/dronline_session*     # from a real session: the client must start from the same saves as the host
     [ -f "$DST/true_config.ini" ] && sed -i 's/^FULLSCREEN=.*/FULLSCREEN="0.000000"\r/' "$DST/true_config.ini"
     printf '[online]\nmode=%s\nplayer=%s\nplayers=%s\nhost=127.0.0.1\nport=7845\ndelay=%s\nlag=%s\nseed=1234\ndebug=1\n' "$2" "$3" "$PLAYERS" "${DRONLINE_DELAY:-auto}" "${DRONLINE_LAG:-0}" > "$DST/dronline.ini"
     echo "$1: $DST"
