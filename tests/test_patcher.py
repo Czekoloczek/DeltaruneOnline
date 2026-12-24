@@ -113,6 +113,7 @@ class RewriteRules(unittest.TestCase):
                    "snd = dro_audio_play_sound_on(em, mus, 1, 0); dro_audio_play_sound(snd_x, 1, 0);", 2)
         self.check("if (!audio_is_playing(s)) audio_stop_all();",
                    "if (!dro_audio_is_playing(s)) dro_audio_stop_all();", 2)
+        self.check("audio_destroy_stream(stream);", "dro_audio_destroy_stream(stream);", 1)
 
     def test_audio_length(self):
         self.check("t = audio_sound_length(snd) * 3;", "t = dro_audio_length(snd) * 3;", 1)
@@ -145,6 +146,24 @@ class RewriteRules(unittest.TestCase):
         self.check('readval = ini_read_real("SHARE_INV", "1", -1);',
                    'readval = ini_read_real("SHARE_INV", "1", -1);', 0)
 
+    def test_keys_by_slot(self):
+        # the key table's slot goes on, not the key: two players may have the same key
+        self.check("if (sunkus_kb_check(global.input_k[i]) || other)",
+                   "if ((!global.kbdBlocked && dro_slot_check(i)) || other)", 1)
+        self.check("sunkus_kb_check_pressed(global.input_k[j + 200])",
+                   "(!global.kbdBlocked && dro_slot_pressed(j + 200))", 1)
+        self.check("if (keyboard_check_pressed(global.input_k[800]))", "if (dro_slot_pressed(800))", 1)
+        self.check("keyboard_check( global.input_k[ 4 ] )", "dro_slot_check( 4 )", 1)
+        # no slot: a key code, another table, the table itself
+        self.check("keyboard_check(k); keyboard_check(other_k[i])", "dro_kb_check(k); dro_kb_check(other_k[i])", 2)
+        for src in ("if (global.input_k[i] == new_key)", "sunkus_kb_check(vk_escape)",
+                    's = "sunkus_kb_check(global.input_k[i])"; // sunkus_kb_check(global.input_k[i])'):
+            self.check(src, src, 0)
+
+    def test_key_settings_do_not_see_the_real_keyboard(self):
+        self.check('if (string(keyboard_key) == "91")', 'if (string(dro_keyboard_key()) == "91")', 1)
+        self.check("keyboard_key = 3; keyboard_lastkey = -1;", "keyboard_key = 3; keyboard_lastkey = -1;", 0)
+
     def test_word_boundaries(self):
         # names that only contain a rewritten name must stay as they are
         src = "my_keyboard_check(1); scr_randomize(); scr_randomise(); xaudio_is_playing(2); keyboard_check_pressedx(3); my_mouse_check_button(1)"
@@ -154,7 +173,7 @@ class RewriteRules(unittest.TestCase):
         src = ("if (keyboard_check_pressed(vk_up) || mouse_check_button(mb_left)) { randomize(); audio_play_sound(a, 1, 0); }\n"
                'x = mouse_x + mouse_y; t = current_time + delta_time; n = ini_read_real("PLAYER_AMOUNT", "1", -1);\n'
                'video_open(f); scr_script_delayed(video_resume, 90); e = ds_map_find_value(async_load, "type"); '
-               "v = scr_get_video_ini_value();")
+               "v = scr_get_video_ini_value(); k = sunkus_kb_check(global.input_k[i]) || keyboard_check(global.input_k[1]);")
         once, _ = dp.rewrite(src)
         twice, n = dp.rewrite(once)
         self.assertEqual(once, twice)
@@ -199,6 +218,41 @@ class ExportCheck(unittest.TestCase):
     def test_no_report_stops(self):
         with self.assertRaises(SystemExit):
             dp.export_check("something else\n")
+
+
+class PlayerAmount(unittest.TestCase):
+    """The mod's start value for the player count, which a PC without its settings file keeps."""
+
+    # made up, in the shape of the mod's code
+    START = """function scr_gamestart()
+{
+    global.gold = 0;
+    global.playeramount = 3;
+    if (ossafe_file_exists("keyconfig_mod.ini"))
+    {
+        n = ini_read_real("PLAYER_AMOUNT", "1", -1);
+        if (n != -1)
+            global.playeramount = n;
+    }
+}
+"""
+
+    def test_start_value(self):
+        other = "global.playeramount = 2;"
+        texts = {dp.GAMESTART: dp.rewrite(self.START)[0], "gml_Object_obj_mainchara_Step_0": other}
+        self.assertEqual(dp.player_amount_hook(texts), "the mod's start value")
+        self.assertIn("global.playeramount = dro_player_amount(3);", texts[dp.GAMESTART])
+        self.assertIn('dro_ini_player_amount("PLAYER_AMOUNT"', texts[dp.GAMESTART])
+        self.assertIn("global.playeramount = n;", texts[dp.GAMESTART])
+        # F1-F3 set the count on purpose; they travel as input
+        self.assertEqual(texts["gml_Object_obj_mainchara_Step_0"], other)
+
+    def test_other_code_stays(self):
+        for src in ("global.gold = 0;", self.START + "global.playeramount = 1;"):
+            texts = {dp.GAMESTART: src}
+            self.assertTrue(dp.player_amount_hook(texts).startswith("skipped"))
+            self.assertEqual(texts[dp.GAMESTART], src)
+        self.assertTrue(dp.player_amount_hook({}).startswith("skipped"))
 
 
 class HeartHooks(unittest.TestCase):

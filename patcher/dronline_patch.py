@@ -27,6 +27,18 @@ REPO = os.path.dirname(HERE)
 MODULE = os.path.join(REPO, "gml", "scr_dronline.gml")
 MODULE_NAME = "gml_GlobalScript_scr_dronline"
 
+# A key that the game looks up by its slot in the key table (global.input_k) -> the action bits of the slot's player,
+# without the key in between: two players can have the same key, and a machine can have other keys. These rules run
+# before the plain keyboard rules below. sunkus_kb_check is the game's wrapper: keyboard_check unless blocked.
+_SLOT = r"\(\s*global\.input_k\[([^\[\]]+)\]\s*\)"
+SLOT_RULES = [
+    (r"\bsunkus_kb_check" + _SLOT, r"(!global.kbdBlocked && dro_slot_check(\1))"),
+    (r"\bsunkus_kb_check_pressed" + _SLOT, r"(!global.kbdBlocked && dro_slot_pressed(\1))"),
+    (r"\bkeyboard_check" + _SLOT, r"dro_slot_check(\1)"),
+    (r"\bkeyboard_check_pressed" + _SLOT, r"dro_slot_pressed(\1)"),
+]
+SLOT_RULES = [(re.compile(a), b) for a, b in SLOT_RULES]
+
 # Built-in input reads -> virtual layer. Order matters only for readability: each pattern ends in "(".
 RULES = [
     (r"\bkeyboard_check_pressed\(", "dro_kb_pressed("),
@@ -82,6 +94,7 @@ RULES = [
     (r"\baudio_resume_sound\(", "dro_audio_resume("),
     (r"\baudio_stop_sound\(", "dro_audio_stop("),
     (r"\baudio_stop_all\(\s*\)", "dro_audio_stop_all()"),
+    (r"\baudio_destroy_stream\(", "dro_audio_destroy_stream("),
     (r"\baudio_pause_all\(\s*\)", "dro_audio_pause_all()"),
     (r"\baudio_resume_all\(\s*\)", "dro_audio_resume_all()"),
     (r"\baudio_sound_length\(", "dro_audio_length("),
@@ -104,7 +117,8 @@ REF_RULES = [(re.compile(r"\bvideo_resume\b(?!\s*\()"), "dro_video_resume")]
 
 # Built-in read-only variables rewritten outside strings, comments, field access and assignments: online,
 # mouse_x/mouse_y give the same off-screen cursor on every PC, and current_time (ms) and delta_time (us) use the
-# lockstep frame clock (docs/DESIGN.md, "System clock").
+# lockstep frame clock (docs/DESIGN.md, "System clock"). keyboard_key is the key held on this PC (the key settings
+# look for the Windows key in it): online there is none.
 # The assignment check skips whitespace and comments: `mouse_x /* note */ = 0` stays as it is. Inside that check
 # a comment must match as a whole (a block comment ends at its first */, a line comment at the end of its line),
 # or the lookahead could stop inside one comment or run on into the next and find an `=` that is not code.
@@ -114,6 +128,7 @@ VAR_RULES = {
     "mouse_y": "dro_mouse_y()",
     "current_time": "dro_current_time()",
     "delta_time": "dro_delta_time()",
+    "keyboard_key": "dro_keyboard_key()",
 }
 VAR_TOKEN_RX = re.compile(
     r'@"[^"]*"|@\'[^\']*\'|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|(?<![.\w])(' + "|".join(VAR_RULES) + r')\b'
@@ -199,6 +214,23 @@ def _function_start(name):
     """The start of `function name(...)` up to and including its `{` (the decompiler may put a // comment after
     the argument list)."""
     return re.compile(r"\bfunction\s+" + name + r"\s*\((?:[^()]|\([^()]*\))*\)[ \t]*(?://[^\n]*)?\s*\{")
+
+
+GAMESTART = "gml_GlobalScript_scr_gamestart"   # start values of a game, among them the mod's player count
+
+
+def player_amount_hook(texts):
+    """The mod's start values set the player count to 3 before it reads its settings file, and a PC without that file
+    keeps them. Online the count is the session's on every machine. scr_gamestart runs at the start, when a save is
+    loaded and after a restart, so its default is what has to change."""
+    src = texts.get(GAMESTART)
+    if src is None:
+        return "skipped (no scr_gamestart)"
+    new, n = re.subn(r"\bglobal\.playeramount\s*=\s*(\d+)\s*;", r"global.playeramount = dro_player_amount(\1);", src)
+    if n != 1:
+        return f"skipped ({n} start values in scr_gamestart instead of 1): without keyconfig_mod.ini the count is the mod's"
+    texts[GAMESTART] = new
+    return "the mod's start value"
 
 
 def immortal_hooks(texts):
@@ -477,14 +509,14 @@ def _rewrite_rule(rx, repl, text):
         if _preceded_by_dot(text, pos, comment_spans, comment_ends):
             return m.group(0)
         count += 1
-        return repl
+        return m.expand(repl)
 
     return rx.sub(_sub, text), count
 
 
 def rewrite(text):
     total = 0
-    for rx, repl in RULES + REF_RULES:
+    for rx, repl in SLOT_RULES + RULES + REF_RULES:
         text, n = _rewrite_rule(rx, repl, text)
         total += n
 
@@ -543,6 +575,7 @@ def patch(a, work):
     heart_gml, heart_note = heart_hooks(texts)
     immortal_gml, immortal_note = immortal_hooks(texts)
     soul_note = soul_alpha(texts)
+    amount_note = player_amount_hook(texts)
     for name, new in texts.items():
         if new != srcs[name]:
             open(os.path.join(imp_dir, name + ".gml"), "w", encoding="utf-8").write(new)
@@ -552,6 +585,7 @@ def patch(a, work):
     module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml
     open(os.path.join(imp_dir, MODULE_NAME + ".gml"), "w", encoding="utf-8").write(module)
     print(f"    {calls} calls in {files} code entries, + obj_time hooks, + {MODULE_NAME}")
+    print(f"    player count from the session: {amount_note}")
     print(f"    own SOUL hooks: {heart_note}")
     print(f"    immortal SOUL hooks: {immortal_note}")
     print(f"    other players' SOULs drawn faint: {soul_note}")
