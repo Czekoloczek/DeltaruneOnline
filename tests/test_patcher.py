@@ -304,6 +304,102 @@ class ImmortalHooks(unittest.TestCase):
     def test_off_module_defines_the_function(self):
         self.assertIn("function dro_immortal_hooked()", dp.IMMORTAL_OFF)
         self.assertIn("return false;", dp.IMMORTAL_OFF)
+
+
+# A made-up FIGHT bar in the shape of the game's (no game code): bolts that move, a check for a missed one, and a
+# script per button that looks for a bolt near the target.
+BAR = """for (i = 0; i < bolttotal; i += 1)
+{
+    if ((boltframe[i] - boltx) < -5)
+        boltalive[i] = 0;
+    draw_sprite(spr_bolt, 0, x + (boltframe[i] * 8) - (boltx * 8), y);
+}
+if (global.playeramount > 2)
+{
+    if (button1_p() && global.char[0] != 0)
+        scr_boltcheck(0);
+    if (button1_p(2) && global.char[2] != 0)
+        scr_boltcheck(2);
+}
+else if (button1_p( 1 ))
+    scr_boltcheck_onebutton(1);
+if (button2_p())
+    scr_boltcheck(1);
+boltx += 1;
+"""
+CHECK = """function %s(arg0 = -1)
+{
+    close = boltframe[i] - boltx;
+    spark = instance_create((boltframe[i] * 8) - (boltx * 8), y, obj_spark);
+}
+"""
+
+
+def fight_texts(**over):
+    t = {"gml_GlobalScript_" + n: CHECK % n for n in dp.FIGHT_CHECKS}
+    t[dp.FIGHT_DRAW] = BAR
+    t["gml_Object_obj_other_Step_0"] = "if (button1_p())\n    boltx = 3;\n"
+    t.update(over)
+    return {k: v for k, v in t.items() if v is not None}
+
+
+class FightHooks(unittest.TestCase):
+    def test_applied(self):
+        t = fight_texts()
+        self.assertEqual(dp.fight_hooks(t), "4 button checks, a press counts where its player saw the bolt")
+        draw = t[dp.FIGHT_DRAW]
+        # whose press it is: button1_p(k) belongs to player k + 1, the other buttons to player 1
+        for old, new in (("button1_p()", "dronline_pressed(1, button1_p())"), ("button1_p(2)", "dronline_pressed(3, button1_p(2))"),
+                         ("button1_p( 1 )", "dronline_pressed(2, button1_p( 1 ))"), ("button2_p()", "dronline_pressed(1, button2_p())")):
+            self.assertIn("if (" + new, draw)
+            self.assertNotIn("if (" + old, draw)
+        # a bolt is missed only when the oldest input can no longer hit it; it is still drawn where it is
+        self.assertIn("if ((boltframe[i] - (boltx - dronline_press_late())) < -5)", draw)
+        self.assertIn("x + (boltframe[i] * 8) - (boltx * 8)", draw)
+        self.assertIn("\nboltx += 1;\n", draw)
+        for n in dp.FIGHT_CHECKS:
+            self.assertEqual(t["gml_GlobalScript_" + n], (CHECK % n).replace("boltx", "(boltx - dronline_press_age())"), n)
+        self.assertEqual(t["gml_Object_obj_other_Step_0"], fight_texts()["gml_Object_obj_other_Step_0"])
+
+    def test_braces(self):
+        code = "if (button1_p(1) && (global.char[1] != 0))\n{\n    scr_boltcheck(1);\n}\n"
+        t = fight_texts(**{dp.FIGHT_DRAW: BAR + code})
+        self.assertEqual(dp.fight_hooks(t), "5 button checks, a press counts where its player saw the bolt")
+
+    def assert_off(self, **over):
+        t = fight_texts(**over)
+        before = copy.deepcopy(t)
+        self.assertTrue(dp.fight_hooks(t).startswith("off, "))
+        self.assertEqual(t, before, "hooks must change nothing when they are off")
+
+    def test_all_or_nothing(self):
+        self.assert_off(**{dp.FIGHT_DRAW: None})
+        self.assert_off(gml_GlobalScript_scr_boltcheck=None)
+        # no check for a missed bolt, or two: a late press would find its bolt gone
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("< -5", "< 0")})
+        self.assert_off(**{dp.FIGHT_DRAW: BAR + "if ((boltframe[i] - boltx) < -5)\n    x = 1;\n"})
+        # a button of an unknown player, or none
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button1_p(2)", "button1_p(3)")})
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button", "key")})
+        # one check among the known ones that gives its player in another way, or is no plain call
+        for check in ("button1_p(1 + 1)", "button1_p(k)", "button1_p(scr_who(1))", "button2_p(1, 0)", "button4_p()",
+                      "script_execute(button1_p, 1)"):
+            with self.subTest(check):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + "if (" + check + ")\n    scr_boltcheck(1);\n"})
+        # a look for a bolt whose press comes from somewhere else, or that is not right under its button check
+        for code in ("if (input_pressed(4))\n    scr_boltcheck(1);\n", "scr_boltcheck(1);\n",
+                     "var a = button1_p();\nvar b = button1_p(2);\nif (a)\n    scr_boltcheck(0);\nif (b)\n    scr_boltcheck(2);\n",
+                     "if (button1_p())\n    x = 1;\nscr_boltcheck(1);\n",
+                     "if (button1_p())\n    x = 1;\nelse\n    scr_boltcheck(1);\n"):
+            with self.subTest(code):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + code})
+        # a script that moves the bolts itself, or does not look at them
+        self.assert_off(gml_GlobalScript_scr_boltcheck=CHECK % "scr_boltcheck" + "boltx += 1;\n")
+        self.assert_off(gml_GlobalScript_scr_boltcheck="function scr_boltcheck()\n{\n}\n")
+        # another caller would be judged by the last press of somebody else
+        self.assert_off(gml_Object_obj_other_Step_0="scr_boltcheck(1);\n")
+
+
 # Made-up draw code in the shape of the SOUL draws (no game code): what the other_souls rewrite must do.
 SOUL_DRAW = """if (color == 2)
 {

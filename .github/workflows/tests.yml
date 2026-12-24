@@ -42,6 +42,7 @@ jobs:
       - name: Host i klienci dostają identyczne wejście
         run: |
           export WINE="$(command -v wine || command -v wine64)"
+          sh native/test_merge.sh
           sh native/test_pair.sh 0 450 2
           sh native/test_pair.sh 30 450 2
           sh native/test_pair.sh 60 450 2
@@ -75,6 +76,7 @@ jobs:
           sh native/build.sh
       - name: Host i klienci dostają identyczne wejście
         run: |
+          sh native/test_merge.sh
           sh native/test_pair.sh 0 450 2
           sh native/test_pair.sh 30 450 2
           sh native/test_pair.sh 60 450 2
