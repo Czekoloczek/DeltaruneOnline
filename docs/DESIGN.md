@@ -230,13 +230,16 @@ save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so
   path. The build stops when code can reach a file in another way (`file_check`), because a client could then write to
   its own saves without a word. Chapters 1 to 4 pass the check too.
 - The first start makes the folder and copies the client's own saves and settings into it (`dronline_files_seed`). A
-  copy that was interrupted goes on at the next start (the file `dronline_session.seeding` marks it), and a file that
-  is in the folder already is never overwritten. Later sessions go on from the folder. If it can't be written, the game
-  says so and starts offline, on the own saves.
+  copy that was interrupted goes on at the next start. The file `dronline_session.seeding` marks it and holds the hash
+  of every file the copy made, so a copy whose original changed since is made again, and the folder never mixes two
+  states of the saves. A file that somebody put into the folder is never overwritten. Later sessions go on from the
+  folder. If it can't be written, the game says so and starts offline, on the own saves.
 - The host sends its gameplay settings, its language and short hashes of its seed, saves and key settings in the
   session flags of WELCOME (`dronline_files_flags`). Before the first shared frame a client takes over the settings,
-  also in the folder's `keyconfig_mod.ini`. With another language it stores the host's and asks for a new start (the
-  texts are loaded before the connection exists). With another seed or other saves it closes and says what to do.
+  also in the folder's `keyconfig_mod.ini`, and reads them back: a file that can't be written would bring the old ones
+  back with the next loaded save, so the client closes then. With another language it stores the host's and asks for a
+  new start (the texts are loaded before the connection exists). With another seed or other saves it closes and says
+  what to do.
   Other key settings only give a warning (log, and the status line for the first 30 s). They matter where dialogue or
   a prompt names a key, where a prompt waits for any key, in the key settings menu, and in the rhythm game, which swaps
   its buttons when confirm and cancel are swapped. Only `keyconfig_0.ini` to `keyconfig_2.ini` are compared.
@@ -245,6 +248,12 @@ save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so
   video was watched, and `[VHS]`, which chapter 3 writes and chapter 5 never reads. The order of its lines does not count, because the engine turns it around with every write. The
   seed is in this hash too: its own 4 bits are only there for a clear message, and one in 16 seeds would pass them.
   `drnet.log` lists every file's hash.
+- Slot 9, the game's own last save, is copied but not compared: it differs as soon as the host plays alone for a moment.
+  The game reads it only after a game over (`scr_tempload`), and writes it before: whenever it loads a save, and when
+  the party lands in a Dark World. A game over earlier than that leads to the hospital in Chapter 5, without slot 9.
+- The files are compared once everybody is connected, so a client that can't play along ends the attempt for the others
+  too, and everybody starts again. The host could refuse it earlier only if `HELLO` carried the hashes, which needs a
+  new protocol; sending the files (issue #15) makes the comparison unnecessary.
 - A player who was a client can host the same co-op game with `saves=session`: the host then plays on the folder too,
   and says so in bit 2, so that the message below names the right source.
 - Still by hand: when the saves differ, the client deletes `dr.ini` and all `filech*` in the folder and copies the

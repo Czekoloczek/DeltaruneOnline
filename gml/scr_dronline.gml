@@ -1129,8 +1129,8 @@ function dronline_files_begin()
 }
 
 // The first start makes the folder and copies this machine's own saves into it. A mark next to the folder stays until all
-// of them are there; as long as it does, the next start adds what is missing. A file that is in the folder already is
-// never touched, and each one gets its name only when it is complete. Own files are only ever read here.
+// of them are there, and as long as it does, the next start goes on with the copy. The last pass finds nothing to do, so
+// the folder holds one state of the saves, also when they changed meanwhile. Own files are only ever read here.
 function dronline_files_seed(_dir)
 {
     var mark = string_replace(_dir, "/", "") + ".seeding";
@@ -1139,20 +1139,20 @@ function dronline_files_seed(_dir)
         if (!file_exists(mark) && !dronline_files_write_test(mark))
             return "the folder for the session's saves can't be written: " + game_save_id + _dir + ".";
         directory_create(_dir);
-        var part = _dir + "copying.tmp";
         var names = dronline_files_names();
-        for (var i = 0; i < array_length(names); i++)
+        var copied = 1;
+        for (var turn = 0; copied > 0; turn++)
         {
-            var to = _dir + names[i];
-            if (file_exists(to) || !file_exists(names[i]))
-                continue;
-            if (file_exists(part))
-                file_delete(part);
-            file_copy(names[i], part);
-            if (file_exists(part) && md5_file(part) == md5_file(names[i]))
-                file_rename(part, to);
-            if (!file_exists(to))
-                return "a save could not be copied to " + game_save_id + to + ".";
+            if (turn == 3)
+                return "your saves change while they are copied for the session. Close other copies of the game and start again.";
+            copied = 0;
+            for (var i = 0; i < array_length(names); i++)
+            {
+                var did = dronline_files_copy(names[i], _dir, mark);
+                if (did < 0)
+                    return "a save could not be copied to " + game_save_id + _dir + names[i] + ".";
+                copied += did;
+            }
         }
         file_delete(mark);
         drnet_log("session files: copied this machine's saves to " + _dir);
@@ -1162,6 +1162,46 @@ function dronline_files_seed(_dir)
         return "the folder for the session's saves can't be written: " + game_save_id + _dir + ".";
     file_delete(test);
     return "";
+}
+
+// Brings one file of the first copy up to date: 1 = the folder changed, 0 = nothing to do, -1 = failed. The mark keeps
+// the hash of every file made here, so a file that somebody else put into the folder is known and never touched. A file
+// gets its name only when it is complete, and an old one goes before the mark names the new one: stopped anywhere, the
+// next start finds a missing file, not a wrong one.
+function dronline_files_copy(_name, _dir, _mark)
+{
+    var to = _dir + _name;
+    var part = _dir + "copying.tmp";
+    var own = file_exists(_name) ? md5_file(_name) : "";
+    var there = file_exists(to) ? md5_file(to) : "";
+    if (own == there)
+        return 0;
+    if (there != "")
+    {
+        ini_open(_mark);
+        var made = ini_read_string("copied", _name, "");
+        ini_close();
+        if (made != there)
+            return 0;
+    }
+    if (own != "")
+    {
+        if (file_exists(part))
+            file_delete(part);
+        file_copy(_name, part);
+        if (!file_exists(part) || md5_file(part) != own)
+            return -1;
+    }
+    if (there != "")
+        file_delete(to);
+    if (own != "")
+    {
+        ini_open(_mark);
+        ini_write_string("copied", _name, own);
+        ini_close();
+        file_rename(part, to);
+    }
+    return (file_exists(to) == (own != "")) ? 1 : -1;
 }
 
 // Writes a file and an ini key into it, and reads both back.
@@ -1207,6 +1247,25 @@ function dronline_files_settings()
     return ["OLD_RHYTHM", "EASIER_BOSS", "SHARE_INV", "PREF_RALSEI", "P2_FEATHER_INVERT", "P3_FEATHER_INVERT"];
 }
 
+// Those settings as they are in the file, one bit each.
+function dronline_files_settings_bits()
+{
+    var keys = dronline_files_settings();
+    var name = dro_save_name("keyconfig_mod.ini");
+    var bits = 0;
+    if (file_exists(name))
+    {
+        ini_open(name);
+        for (var i = 0; i < array_length(keys); i++)
+        {
+            if (ini_read_real(keys[i], "1", 0) > 0)
+                bits |= (1 << i);
+        }
+        ini_close();
+    }
+    return bits;
+}
+
 // What must be the same on every machine, as session flags. Bits 4 to 7: hash of the key settings, 8 to 13: the mod's
 // settings, 14: the language (1 = Japanese), 15 to 18: hash of the seed, 19 to 31: hash of the saves this chapter
 // reads and the seed (so a seed that slips through the first one is still found). Bit 2, only from the host: it plays
@@ -1214,18 +1273,7 @@ function dronline_files_settings()
 function dronline_files_flags()
 {
     var flags = (dronline_files_keys() << 4) | (dronline_hex(string_copy(md5_string_utf8(string(global.dro_seed)), 1, 1)) << 15);
-    var keys = dronline_files_settings();
-    var name = dro_save_name("keyconfig_mod.ini");
-    if (file_exists(name))
-    {
-        ini_open(name);
-        for (var i = 0; i < array_length(keys); i++)
-        {
-            if (ini_read_real(keys[i], "1", 0) > 0)
-                flags |= (1 << (8 + i));
-        }
-        ini_close();
-    }
+    flags |= (dronline_files_settings_bits() << 8);
     if (dronline_files_lang() == "ja")
         flags |= (1 << 14);
     if (global.dro_mode == "host" && global.dro_save_dir != "")
@@ -1338,12 +1386,14 @@ function dronline_files_agree()
     if (((host >> 15) & 15) != ((mine >> 15) & 15))
         return "seed= in " + global.dro_ini + " differs from the host's. Set the same number on every PC and start again.";
     if ((host >> 19) != (mine >> 19))
-        return "your saves differ from the host's. Copy dr.ini and all files whose names start with filech or keyconfig from the " + ((host & 4) ? "folder dronline_session" + ((global.dro_role != "") ? " (or dronline_session_<role>)" : "") + " in the host's save folder" : "host's save folder") + " into " + game_save_id + string_replace(global.dro_save_dir, "/", "") + ", delete the ones the host does not have, and start again. That folder holds your co-op progress: keep a copy if yours is the newer one. Your own saves stay as they are. If it does not help, check that seed= is the same.";
+        return "your saves differ from the host's. Copy dr.ini and all files whose names start with filech or keyconfig from the " + ((host & 4) ? "folder that the host plays on (dronline_session in the host's save folder, or dronline_session_<role>; the host's drnet log names it)" : "host's save folder") + " into " + game_save_id + string_replace(global.dro_save_dir, "/", "") + ", delete the ones the host does not have, and start again. That folder holds your co-op progress: keep a copy if yours is the newer one. Your own saves stay as they are. If it does not help, check that seed= is the same.";
     if (((host >> 14) & 1) != ((mine >> 14) & 1))
     {
         ini_open(dro_save_name("true_config.ini"));
         ini_write_string("LANG", "LANG", ((host >> 14) & 1) ? "ja" : "en");
         ini_close();
+        if (dronline_files_lang() != (((host >> 14) & 1) ? "ja" : "en"))
+            return "the host's language can't be saved in " + game_save_id + dro_save_name("true_config.ini") + ". Is the file read-only?";
         return "the host plays in " + (((host >> 14) & 1) ? "Japanese" : "English") + ". This is set for the session now; start the game again.";
     }
     var keys = dronline_files_settings();
@@ -1364,6 +1414,8 @@ function dronline_files_agree()
         variable_global_set(vars[i], on);
     }
     ini_close();
+    if (dronline_files_settings_bits() != ((host >> 8) & 63))
+        return "the host's settings can't be saved in " + game_save_id + dro_save_name("keyconfig_mod.ini") + ". Is the file read-only?";
     return "";
 }
 

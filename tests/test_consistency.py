@@ -219,14 +219,27 @@ class ReturnValues(unittest.TestCase):
         for part in ("(host >> 15) & 15) != ((mine >> 15) & 15", "(host >> 19) != (mine >> 19)",
                      "((host >> 14) & 1) != ((mine >> 14) & 1)"):
             self.assertIn(part, agree)
+        # what the client takes over is read back from the file, because the game reads it again with every loaded save
+        self.assertLess(agree.index("ini_write_real("), agree.index("dronline_files_settings_bits() != ((host >> 8) & 63)"))
+        self.assertLess(agree.index('ini_write_string("LANG"'), agree.index("dronline_files_lang() !="))
         self.assertEqual(gml_body("dronline_files_flags").count("string(global.dro_seed)"), 2)
         self.assertLess(gml_body("dronline_files_dr_ini").index("array_sort("),
                         gml_body("dronline_files_dr_ini").rindex("md5_string_utf8("))
 
     def test_first_copy_never_touches_what_is_there(self):
-        seed = gml_body("dronline_files_seed")
-        self.assertIn("if (file_exists(to) || !file_exists(names[i]))\n                continue;", seed)
-        self.assertEqual(re.findall(r"file_delete\((\w+)\)", seed), ["part", "mark", "test"])
+        seed, copy = gml_body("dronline_files_seed"), gml_body("dronline_files_copy")
+        self.assertEqual(re.findall(r"file_delete\((\w+)\)", seed), ["mark", "test"])
+        self.assertEqual(re.findall(r"file_delete\((\w+)\)", copy), ["part", "to"])
+        self.assertIn('var to = _dir + _name;\n    var part = _dir + "copying.tmp";', copy)
+        # only a file that this copy made itself may be replaced
+        self.assertIn("if (made != there)\n            return 0;", copy)
+        # stopped at any point, the next start finds a missing file, never a wrong one or one it takes for somebody else's
+        steps = ["made != there", "file_copy(_name, part)", "md5_file(part) != own", "file_delete(to)",
+                 "ini_write_string(", "file_rename(part, to)"]
+        self.assertEqual(steps, sorted(steps, key=copy.index))
+        # the mark goes only after a pass that found nothing to copy, so the folder holds one state of the saves
+        self.assertRegex(seed, r"for \(var turn = 0; copied > 0; turn\+\+\)")
+        self.assertLess(seed.index("copied += did"), seed.index("file_delete(mark)"))
         self.assertLess(seed.index("dronline_files_write_test(mark)"), seed.index("directory_create("),
                         "without the mark an empty folder would count as finished")
 
