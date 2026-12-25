@@ -1411,7 +1411,7 @@ def analyze(texts, parents=None):
             made = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
             any_function = bool(DISPATCH.search(reach_of(entry)))
             for kind, x in followed:
-                any_function |= bool(DISPATCH.search("\n".join(funcs[x][2] if kind == "script" else x)))
+                any_function |= bool(DISPATCH.search("\n".join(script_lines[x] if kind == "script" else x)))
                 if kind == "script":
                     if x not in made_in:
                         made_in[x] = {r for r in create_targets("\n".join(funcs[x][2]), funcs[x][1], wrappers)
@@ -1730,8 +1730,9 @@ METHOD_ARG = re.compile(r"\bmethod\s*\((?P<bind>.*?),\s*function\b")
 SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*"
                             r"((?:[A-Za-z_]\w*(?:\[(?:[^][\"'\n]|\[[^][\"'\n]*\])*\])*\s*\.\s*)*[A-Za-z_]\w*)"
                             r"\s*(?:,\s*|(?=\)))")
-# what direct_calls() leaves of them: the function comes from an expression, script_execute(k ? a : b)
-DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(")
+# a function given by an expression: what direct_calls() leaves of them, script_execute(k ? a : b), and a call straight
+# from an array or from what another call returns, list[0]() and pick()()
+DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(|[\])]\s*\(")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller

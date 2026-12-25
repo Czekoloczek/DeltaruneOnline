@@ -1773,11 +1773,17 @@ class CameraRules(unittest.TestCase):
     def test_a_function_given_by_an_expression_in_drawing_code_keeps_it_off(self):
         # it could be any function, also one that stores what it reads from the camera
         scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
-                   "gml_GlobalScript_scr_run": "function scr_run()\n{\n    script_execute(\"scr_\" + global.name);\n}"}
+                   "gml_GlobalScript_scr_run": "function scr_run()\n{\n    script_execute(\"scr_\" + global.name);\n}",
+                   "gml_GlobalScript_scr_step": "function scr_step()\n{\n    global.steps[arg0]();\n}",
+                   "gml_GlobalScript_scr_label": "function scr_label()\n{\n    // list[0]()\n"
+                                                 "    draw_text(0, 0, \"script_execute(k ? a : b), list[0]()\");\n}"}
         for draw, unsafe_too in (("script_execute(k ? scr_a : scr_b);", True), ("script_execute(list[0]);", True),
                                  ("script_execute_ext(asset_get_index(\"scr_a\"), [1]);", True),
                                  ("method_call(k ? f : g, [1]);", True), ("scr_run();", True), ("held();", True),
-                                 ("draw_self();", False), ("draw_text(0, 0, \"script_execute(k ? a : b)\");", False)):
+                                 ("list[0]();", True), ("steps[i][1](2);", True), ("scr_pick()();", True),
+                                 ("scr_step(1);", True), ("scr_label();", False),
+                                 ("draw_self();", False), ("draw_text(0, 0, \"script_execute(k ? a : b)\");", False),
+                                 ("draw_text(list[0], (y + 1) * (z), \"list[0]()\");", False)):
             texts = {"gml_Object_obj_v_Draw_0": draw,
                      "gml_Object_obj_v_Create_0": "held = function()\n{\n    script_execute(k ? scr_a : scr_b);\n};"}
             _, _, unsafe = self.rules({**scripts, **texts})

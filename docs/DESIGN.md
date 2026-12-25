@@ -607,7 +607,8 @@ even its own player. There are three answers, and each can be turned on or off:
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
   holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
   followed. Drawing code that runs one which `script_execute()` or `method_call()` gets from an expression
-  (`script_execute(k ? a : b)`) keeps the own camera off, because any function could run there. A user event run on,
+  (`script_execute(k ? a : b)`), or that calls one straight from an array or from what another call returns
+  (`list[0]()`, `pick()()`), keeps the own camera off, because any function could run there. A user event run on,
   or the destruction or creation of, an instance the analysis can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
   as in
   `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an
@@ -660,7 +661,9 @@ even its own player. There are three answers, and each can be turned on or off:
     or scripts first, targets chosen by the camera, state changed under a camera condition) puts the object on a
     list, and while one of those objects exists the own camera stays on the shared view (`dro_cam_unsafe()`,
     generated per build). If the analysis itself fails, the build still works and the own camera never moves; that
-    depends only on the decompiled code, so every build of the same files falls back alike. If the object parents
+    depends only on the decompiled code, so every build of the same files falls back alike. Running out of memory
+    (`MemoryError`) stops the build instead: that is this machine's limit, and another machine would build a
+    different `data.win`. If the object parents
     that `export_code.csx` writes for it can't be written or read, the build stops: a `data.win` built without them
     would differ from the other players' builds of the same files, and the handshake refuses a different `data.win`.
     An empty file is not an error: `export_code.csx` writes it whole or not at all, so it means that no object has a
