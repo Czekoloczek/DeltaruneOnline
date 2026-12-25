@@ -8,8 +8,10 @@ test_drnet.exe is the game on one side or on both; this script is the rest and s
   stranger   while a host waits and plays, another program sends it player 2's goodbye, wrong input and a wrong
              hash, as a game of an earlier session does when it closes late: the session must not notice
   crossed    a client leaves just as the host welcomes it: the host stops at once, not after 10 s; with 3 players the
-             third one stops too and names the player who left, also when its WELCOME got lost
-  number     two games are player 2: the one that was there first keeps the place
+             third one stops too and names the player who left, also when its WELCOME got lost and when the host's
+             goodbye arrives before that player's
+  number     two games are player 2: the one that was there first keeps the place; if it crashed, the session starts
+             with the other one, not with the dead one
   overtaken  3 players: the host's goodbye arrives before another player's last input: the client still plays its
              last frame, and when that input never comes, it gives up well before the 10 s timeout
   relay      3 players: the host's goodbye goes out together with the other players' last input, unchanged
@@ -234,29 +236,29 @@ class Test:
         check("player 2 left the game" in out, "the host names the wrong player", out)
         self.cleanup()
 
-        host = self.peer(PORT)                              # WELCOME got lost: only the goodbyes arrive
-        client = self.game("client", 3, 3, 60)
-        to = None
-        end = time.monotonic() + 20
-        while to is None and time.monotonic() < end:
-            data, addr = host.recv()
-            if data and parse(data)[0] == HELLO:
-                to = addr
-        check(to, "the client did not say HELLO")
-        host.send(frames(2, 3, 0, [], BYE), to)
-        host.send(frames(1, 3, 0, [1], BYE), to)
-        begin = time.monotonic()
-        code, out = self.end(client)
-        took = time.monotonic() - begin
-        check("connect failed: player 2 left the game" in out and took < 5,
-              f"the client that was never welcomed needed {took:.1f} s to stop", out)
+        # WELCOME got lost, only the goodbyes arrive: in order, the host's first, only the host's
+        for order, left in (((2, 1), 2), ((1, 2), 2), ((1,), 1)):
+            host = self.peer(PORT)
+            client = self.game("client", 3, 3, 60)
+            to = None
+            end = time.monotonic() + 20
+            while to is None and time.monotonic() < end:
+                data, addr = host.recv()
+                if data and parse(data)[0] == HELLO:
+                    to = addr
+            check(to, "the client did not say HELLO")
+            for i, p in enumerate(order):
+                time.sleep(0.1 if i else 0)
+                host.send(frames(p, 3, 0, [1] if p == 1 else [], BYE), to)
+            begin = time.monotonic()
+            code, out = self.end(client)
+            took = time.monotonic() - begin
+            check(f"connect failed: player {left} left the game" in out and took < 5,
+                  f"the client that was never welcomed needed {took:.1f} s to stop, goodbyes of {order}", out)
+            self.cleanup()
 
-    def number(self):
-        host = self.game("host", 3, 1, 60)
-        first, second, third = self.peer(), self.peer(), self.peer()
-        got = {first: False, second: False, third: False}
-        # the host must hear player 2's first game before the second one: wait until it answers at all (it refuses a
-        # client that expects two players)
+    def heard(self):
+        """Waits until the host answers at all: it refuses a client that expects two players."""
         probe, answer = self.peer(), None
         end = time.monotonic() + 25
         while not (answer and parse(answer)[0] == REJECT) and time.monotonic() < end:
@@ -264,6 +266,12 @@ class Test:
             time.sleep(0.1)
             answer, _ = probe.recv()
         check(answer and parse(answer)[0] == REJECT, "the host does not answer")
+
+    def number(self):
+        host = self.game("host", 3, 1, 60)
+        first, second, third = self.peer(), self.peer(), self.peer()
+        got = {first: False, second: False, third: False}
+        self.heard()                                        # the first game must call the host before the second one
         begin = time.monotonic()
         started = None
         while time.monotonic() - begin < 25 and not (got[third] and time.monotonic() - started > 1):
@@ -282,6 +290,27 @@ class Test:
         self.end(host)
         check(got[first] and got[third] and not got[second],
               "the second game with player 2's number took the place", list(got.values()))
+        self.cleanup()
+
+        host = self.game("host", 3, 1, 60)                  # player 2 calls once and crashes, then starts again
+        first, second, third = self.peer(), self.peer(), self.peer()
+        got = {first: False, second: False, third: False}
+        self.heard()
+        first.send(self.hello(2, 3))
+        time.sleep(0.1)
+        begin = time.monotonic()
+        while not (got[second] and got[third]) and time.monotonic() - begin < 5:
+            second.send(self.hello(2, 3))
+            time.sleep(0.05)
+            third.send(self.hello(3, 3))
+            for p in got:
+                data, _ = p.recv()
+                got[p] = got[p] or bool(data and parse(data)[0] == WELCOME)
+        second.send(hdr(LEAVE, 2, 3))
+        third.send(hdr(LEAVE, 3, 3))
+        self.end(host)
+        check(got[second] and got[third] and not got[first],
+              "the session started with the crashed game of player 2", list(got.values()))
 
     def overtaken(self):
         for late in (True, False):

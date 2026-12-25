@@ -108,7 +108,7 @@
 #define MAX_DELAY ((WINDOW - 2) / 2)
 #define LOBBY_SILENT_US 2000000   /* host: a client not yet welcomed that sent no HELLO for 2 s no longer counts */
 #define SLOT_BUSY_US 1000000      /* host: a client that said HELLO less than 1 s ago keeps its player number */
-#define BYE_GRACE_US 250000       /* client: how long input that the host's goodbye overtook may still arrive */
+#define BYE_GRACE_US 250000       /* client: how long input or a goodbye that the host's goodbye overtook may still arrive */
 
 /* BYE: an input packet that also says goodbye; REJECT: host refuses a HELLO (version, player count or data.win);
  * LEAVE: a client goes before it was welcomed (header only). Earlier protocol 5 builds ignore LEAVE, and the host's
@@ -156,6 +156,7 @@ static int reject_logged;
 static struct sockaddr_in peer[MAXP + 1];   /* host: client addresses; client: peer[1] = host */
 static int have_peer[MAXP + 1];
 static uint64_t hello_us[MAXP + 1];         /* host, before connected: when each client last said HELLO */
+static uint64_t rival_us[MAXP + 1];         /* ... and when another game last asked for that client's number (0 = none) */
 static struct sockaddr_in left_addr[MAXP + 1];  /* host, before connected: where a client's LEAVE came from */
 static uint64_t left_us[MAXP + 1];          /* ... and when (0 = none) */
 static int said_hello;                      /* client: has sent HELLO since drnet_start (only then is LEAVE sent) */
@@ -620,6 +621,20 @@ static void lobby_forget_silent(uint64_t now)
         }
 }
 
+/* Client that still waits for WELCOME (lock held): the host says goodbye only to players of its session, so this one
+ * was welcomed, but its WELCOME got lost. The host closes its port now and answers no HELLO any more: stop waiting.
+ * With 3 players the goodbye of the one who left can arrive after the host's (reordered), so it gets a moment. */
+static void end_waiting(uint64_t now)
+{
+    int q, who = 1;
+    if (is_host || connected || connect_err || !gone[1]) return;
+    for (q = 2; q <= players; q++) if (gone[q]) who = q;     /* whose goodbye ended the session */
+    if (who == 1 && players > 2 && now - bye_us[1] <= BYE_GRACE_US) return;
+    connect_err = 1;
+    left_status(who);
+    logm("the session ended before WELCOME arrived: %s", status);
+}
+
 /* Runs on the network thread, with the lock held. */
 static void handle(const char *buf, int len, const struct sockaddr_in *from, uint64_t now)
 {
@@ -697,6 +712,7 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
            gets in, because the old one is silent by then. */
         if (have_peer[h->player] && !same_addr(&peer[h->player], from) && now - hello_us[h->player] < SLOT_BUSY_US) {
             char msg[192];
+            rival_us[h->player] = now;
             snprintf(msg, sizeof(msg), "two players use player=%d in dronline.ini", h->player);
             note_reject(msg, NULL);
             return;
@@ -705,9 +721,11 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
         /* WELCOME only once every player is in: a welcomed client starts playing, and with 3 players its first
            exchange would wait for a host that still waits for the third, and give up after 10 s. Clients repeat
            HELLO every 200 ms until they are welcomed, so each one gets its WELCOME then. "In" means still here:
-           a client that left (LEAVE) or went silent no longer counts (lobby_forget_silent, issue #58). */
+           a client that left (LEAVE) or went silent no longer counts (lobby_forget_silent, issue #58). One whose
+           number another game asked for counts only once it has called again: if it crashed, the session would start
+           with the dead game, and the new one could not get in any more. */
         lobby_forget_silent(now);
-        for (q = 2; q <= players; q++) if (!have_peer[q]) all = 0;
+        for (q = 2; q <= players; q++) if (!have_peer[q] || hello_us[q] <= rival_us[q]) all = 0;
         if (all) {
             fill_hdr(&w.h, T_WELCOME, 1);
             w.flags = session_flags;
@@ -782,15 +800,7 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
             bye_last[k->h.player] = k->count ? (int32_t)(k->first + k->count - 1) : -1;
             bye_us[k->h.player] = now;
             logm("player %d said goodbye (last frame %d)", k->h.player, bye_last[k->h.player]);
-            /* The host says goodbye only to players of its session, so this client was welcomed, but its WELCOME got
-               lost. The host closes its port now and answers no HELLO any more: stop waiting for it. */
-            if (!is_host && !connected && !connect_err && k->h.player == 1) {
-                int q, who = 1;
-                for (q = 2; q <= players; q++) if (gone[q]) who = q;     /* whose goodbye ended the session */
-                connect_err = 1;
-                left_status(who);
-                logm("the session ended before WELCOME arrived: %s", status);
-            }
+            end_waiting(now);
         }
         SetEvent(ev_input);
     } else if (h->type == T_HASH && len >= (int)sizeof(hash_pkt)) {
@@ -858,6 +868,7 @@ static DWORD WINAPI net_thread(LPVOID unused)
             unlock(); Sleep(5); lock();
         }
         lobby_forget_silent(now_us());
+        end_waiting(now_us());
         flush_queue(now_us());
         unlock();
     }
@@ -1012,7 +1023,7 @@ EXPORT double drnet_start(double host_flag, double port, double nplayers, double
     a.sin_port = htons(is_host ? (u_short)port : 0); a.sin_addr.s_addr = INADDR_ANY;
     if (bind(sock, (struct sockaddr *)&a, sizeof(a)) != 0) { int r = fail("bind"); closesocket(sock); sock = INVALID_SOCKET; WSACleanup(); return r; }
     for (p = 0; p <= MAXP; p++) {
-        have_peer[p] = 0; hello_us[p] = 0; left_us[p] = 0; gone[p] = 0; bye_last[p] = -1; bye_us[p] = 0; srtt[p] = rttvar[p] = 0; rx_ts[p] = 0;
+        have_peer[p] = 0; hello_us[p] = 0; rival_us[p] = 0; left_us[p] = 0; gone[p] = 0; bye_last[p] = -1; bye_us[p] = 0; srtt[p] = rttvar[p] = 0; rx_ts[p] = 0;
         for (i = 0; i < RING; i++) frame_of[p][i] = -1;
         for (i = 0; i < HRING; i++) hash_frame[p][i] = -1;
     }
