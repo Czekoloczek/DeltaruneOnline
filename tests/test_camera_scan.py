@@ -729,7 +729,9 @@ class CameraRules(unittest.TestCase):
             "gml_GlobalScript_scr_cam": "function scr_cam()\n{\n    return camerax();\n}",
             "gml_Object_obj_mk_Draw_0": "f();",
         })
-        self.assertEqual(dict(unsafe), {})
+        # f could be any function, which lists obj_mk once, and not because of the camera read in scr_cam
+        self.assertEqual(len(unsafe["obj_mk"]), 1, dict(unsafe))
+        self.assertIn("a function given by an expression", unsafe["obj_mk"][0])
 
     def test_an_instance_variable_named_like_a_parameter_holds_a_function(self):
         # only a bare arg1 is the parameter of the function it is in: self.arg1 and obj_mk.arg1 are variables
@@ -1558,6 +1560,31 @@ class CameraRules(unittest.TestCase):
             self.assertEqual("obj_v" in unsafe, unsafe_too, draw)
         # outside drawing code the shared view is on
         _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Step_0": "script_execute(k ? scr_a : scr_b);"})
+        self.assertEqual(dict(unsafe), {})
+
+    def test_a_function_from_a_parameter_in_drawing_code_keeps_it_off(self):
+        # the callers decide which function it is, and the analysis does not follow what they pass
+        scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
+                   "gml_GlobalScript_scr_run": script("scr_run", "arg0", "    arg0();\n"),
+                   "gml_GlobalScript_scr_exec": script("scr_exec", "arg0, arg1", "    script_execute(arg1, arg0);\n"),
+                   "gml_GlobalScript_scr_call": script("scr_call", "arg0", "    method_call(arg0, [1]);\n"),
+                   "gml_GlobalScript_scr_copy": script("scr_copy", "arg0", "    var _cb = arg0;\n    _cb();\n"),
+                   "gml_GlobalScript_scr_else": script("scr_else", "arg0",
+                                                       "    var _f = arg0 ?? scr_a;\n    var _g = _f;\n    _g();\n"),
+                   "gml_GlobalScript_scr_keep": script("scr_keep", "arg0", "    kept = method(self, arg0);\n"),
+                   "gml_GlobalScript_scr_size": script("scr_size", "arg0, arg1",
+                                                       "    var scr_b = arg0;\n    draw_text(arg0, (arg1) * 2, \"arg0()\");\n"),
+                   "gml_GlobalScript_scr_b": script("scr_b", "", "    draw_self();\n")}
+        for draw, unsafe_too in (("scr_run(scr_a);", True), ("scr_exec(1, scr_a);", True), ("scr_call(scr_a);", True),
+                                 ("scr_copy(scr_a);", True), ("scr_else(scr_a);", True), ("kept();", True),
+                                 ("self.kept();", True), ("held();", True), ("scr_size(1, 2);", False),
+                                 ("scr_b();", False), ("draw_text(0, 0, kept);", False)):
+            texts = {"gml_Object_obj_v_Draw_0": draw,
+                     "gml_Object_obj_v_Create_0": "scr_keep(scr_a);\nheld = function(arg0)\n{\n    arg0();\n};"}
+            _, _, unsafe = self.rules({**scripts, **texts})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, draw)
+        # outside drawing code the shared view is on
+        _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Step_0": "scr_run(scr_a);"})
         self.assertEqual(dict(unsafe), {})
 
     def test_assignments_are_read_without_backtracking(self):

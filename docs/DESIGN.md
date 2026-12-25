@@ -612,7 +612,8 @@ even its own player. There are three answers, and each can be turned on or off:
   holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
   followed. Drawing code that runs one which `script_execute()` or `method_call()` gets from an expression
   (`script_execute(k ? a : b)`), or that calls one straight from an array or from what another call returns
-  (`list[0]()`, `pick()()`), keeps the own camera off, because any function could run there. A user event run on,
+  (`list[0]()`, `pick()()`), or through a parameter (`arg0()`, also after `f = arg0`, by the name of the variable),
+  keeps the own camera off, because any function could run there. A user event run on,
   or the destruction or creation of, an instance the analysis can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
   as in
   `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an

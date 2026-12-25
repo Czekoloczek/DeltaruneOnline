@@ -75,8 +75,9 @@ variables of the instance it runs for. A call through a variable changes state a
 fields). Where one reads or moves the camera, that lists the object; for that a method is found by name, whichever
 object defines it. A function passed to a script as an argument (a parameter: a bare arg0, arg1, ... holds what each
 call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed. Where drawing code
-runs one that script_execute() or method_call() gets from an expression (script_execute(k ? a : b)), its object keeps
-the own camera off: any function could run there.
+runs one that script_execute() or method_call() gets from an expression (script_execute(k ? a : b)), or one that a
+parameter holds (arg0(), or f() after f = arg0: function_refs), its object keeps the own camera off: any function could
+run there.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -1225,7 +1226,7 @@ def analyze(texts, parents=None):
     script_pairs = {name: call_pairs(strip_strings("\n".join(lines))) for name, (_, _, lines) in funcs.items()}
     method_pairs = {m: call_pairs(strip_strings("\n".join("\n".join(b) for b in bodies)))
                     for m, bodies in methods.items()}
-    refs = function_refs(texts, method_set, set(funcs))
+    refs, handed = function_refs(texts, method_set, set(funcs))
     reached_cache = {}
 
     def reached(name, field=False, either=False):
@@ -1396,10 +1397,17 @@ def analyze(texts, parents=None):
         live, fs = reach_parts(entry)
         return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
 
+    def runs_any(code):
+        """Whether the code calls a function that could be any: one given by an expression or held by a parameter
+        (DISPATCH), or by a variable that got it from a parameter (handed); a bare call can be the script instead."""
+        return bool(DISPATCH.search(code)) or any(
+            name in handed and (dot or name not in funcs) for dot, name in QUALIFIED_CALL.findall(code))
+
     def runs_of(entry):
         """(events run, destroyed instances, made objects, copies, activated objects, stopped instances, whether it
-        runs a function given by an expression: DISPATCH) of the entry's code (reach_parts), with each script and each function kept in a variable that it calls read for the
-        instance it runs for (receivers(), functions()), not as the entry's own code: events_run(),
+        runs a function that could be any: runs_any()) of the entry's code (reach_parts), with each script and each
+        function kept in a variable that it calls read for the instance it runs for (receivers(), functions()), not as
+        the entry's own code: events_run(),
         destroyed_objects(), the objects whose instances it makes (create_targets), "?" for one it can't name,
         copied_objects(), activated_objects() and stopped_objects(). An object that a script's parameter names is
         decided where the script is called; one that a parameter of a function kept in a variable names can't be."""
@@ -1409,9 +1417,9 @@ def analyze(texts, parents=None):
             followed = []
             pairs = receivers(live, script_lines, functions, m.group("obj") if m else None, followed)
             made = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
-            any_function = bool(DISPATCH.search(reach_of(entry)))
+            any_function = runs_any(reach_of(entry))
             for kind, x in followed:
-                any_function |= bool(DISPATCH.search("\n".join(script_lines[x] if kind == "script" else x)))
+                any_function |= runs_any("\n".join(script_lines[x] if kind == "script" else x))
                 if kind == "script":
                     if x not in made_in:
                         made_in[x] = {r for r in create_targets("\n".join(funcs[x][2]), funcs[x][1], wrappers)
@@ -1461,9 +1469,9 @@ def analyze(texts, parents=None):
         """(events, unknown): the Draw-time events and everything they run right away, as (label, entry, owner:
         whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED, ANY_FUNCTION,
         HOOK_RUN or TIME_OFF) what lists it with no line of its own to show, as (kind, what, where): instances and
-        events it can't name, functions given by an expression, runs of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera,
-        and code that stops obj_time (stopped_objects(), or destroys it), whose events put the shared camera back.
-        Fills LAST_CREATES and LAST_ACTIVATES."""
+        events it can't name, functions given by an expression or a parameter, runs of obj_time's Pre-Draw or Post-Draw
+        (HOOKED), where the patcher's calls move the camera, and code that stops obj_time (stopped_objects(), or
+        destroys it), whose events put the shared camera back. Fills LAST_CREATES and LAST_ACTIVATES."""
         events, unknown = [], defaultdict(list)
         LAST_CREATES.clear()
         LAST_ACTIVATES.clear()
@@ -1731,8 +1739,9 @@ SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*"
                             r"((?:[A-Za-z_]\w*(?:\[(?:[^][\"'\n]|\[[^][\"'\n]*\])*\])*\s*\.\s*)*[A-Za-z_]\w*)"
                             r"\s*(?:,\s*|(?=\)))")
 # a function given by an expression: what direct_calls() leaves of them, script_execute(k ? a : b), and a call straight
-# from an array or from what another call returns, list[0]() and pick()()
-DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(|[\])]\s*\(")
+# from an array or from what another call returns, list[0]() and pick()(), or through a parameter (PARAM), arg0(), which
+# script_execute(arg0) reads as too
+DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(|[\])]\s*\(|(?<![.\w])arg(?:ument)?\d+\s*\(")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller
@@ -1749,14 +1758,15 @@ def direct_calls(text):
 
 
 def function_refs(texts, methods, scripts):
-    """name -> the functions that a variable of that name can hold, ("method", m) of `methods` and ("script", s) of
-    `scripts`: one given a function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)),
+    """(refs, handed). refs: name -> the functions that a variable of that name can hold, ("method", m) of `methods`
+    and ("script", s) of `scripts`: one given a function by a plain assignment (f = shake, self.f = obj.shake, f = method(self, shake)),
     also through other such variables (g = f). By name, like the methods themselves (method_bodies). A value that
     names an instance (self.shake, obj.shake) is that instance's variable, also where a script has the name; a bare
     one can be the script. A parameter (arg0, arg1, ...) holds what the caller passes, which is not followed, and is
     not shared with other functions' parameters of that name; that is the bare name only: self.arg0 and inst.arg0 are
-    instance variables like any other."""
-    given = defaultdict(set)
+    instance variables like any other. handed: the names of the variables that can hold a parameter's value (f = arg0,
+    f = arg0 ?? scr_x), also through others: a function in one of those could be any."""
+    given, handed = defaultdict(set), set()
     for text in texts.values():
         for s in chain.from_iterable(statements([strip_strings(line) for line in text.split("\n")])):
             m = match_assign(s)
@@ -1770,6 +1780,9 @@ def function_refs(texts, methods, scripts):
             r = REF_VALUE.fullmatch(value)
             lhs = re.sub(r"\s+", "", m.group("lhs"))
             name = lhs.split(".")[-1]
+            if not ("." not in lhs and PARAM.fullmatch(name)) \
+                    and any(PARAM.fullmatch(unwrap(v)) for v in re.split(r"\?\?|[?:]", value)):
+                handed.add(name)
             if r and not ("." not in lhs and PARAM.fullmatch(name)) \
                     and not ("." not in value and PARAM.fullmatch(r.group(1))):
                 given[name].add((r.group(1), "." in value))
@@ -1788,7 +1801,10 @@ def function_refs(texts, methods, scripts):
             if new - refs.get(name, set()):
                 refs[name] = refs.get(name, set()) | new
                 grew = True
-    return refs
+            if name not in handed and any(v in handed for v, _ in values):
+                handed.add(name)
+                grew = True
+    return refs, handed
 
 
 def function_end(lines, i):
