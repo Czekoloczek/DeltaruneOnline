@@ -74,8 +74,9 @@ variables of the instance it runs for. A call through a variable changes state a
 (spawn(camerax()) where spawn = scr_spawn_at: script_info, held; self.spawn(...) also where a script is called spawn:
 fields). Where one reads or moves the camera, that lists the object; for that a method is found by name, whichever
 object defines it. A function passed to a script as an argument (a parameter: a bare arg0, arg1, ... holds what each
-call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed, nor is one that
-script_execute() or method_call() gets from an expression (script_execute(k ? a : b)).
+call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed. Where drawing code
+runs one that script_execute() or method_call() gets from an expression (script_execute(k ? a : b)), its object keeps
+the own camera off: any function could run there.
 
 Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
 are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
@@ -127,7 +128,7 @@ BUILTIN_EFFECTS = [
     ("random", r"random|irandom|random_range|irandom_range|choose|randomize|random_set_seed|dro_random\w*"
                r"|dro_irandom\w*|dro_choose|dro_randomize|array_shuffle\w*|ds_list_shuffle"),
     ("call", r"instance_activate\w*|instance_deactivate\w*|event_user|event_perform\w*|room_goto\w*|room_restart"
-             r"|game_change|dro_game_change|game_end|game_restart|ds_(?:list|map|grid|queue|stack|priority)_(?:add"
+             r"|game_change|dro_game_change|game_end|game_restart|dro_game_restart|ds_(?:list|map|grid|queue|stack|priority)_(?:add"
              r"|set|replace|delete|clear|insert|destroy|create)\w*|array_(?:push|pop|insert|delete|resize|copy|sort)\w*"
              r"|audio_play_sound\w*|snd_play\w*|mus_play\w*|snd_stop\w*|audio_stop\w*|dro_aud\w*|path_start|path_end"
              r"|motion_set|motion_add|move_towards_point|move_contact\w*|move_outside\w*|move_snap|alarm_set"
@@ -1396,8 +1397,8 @@ def analyze(texts, parents=None):
         return "\n".join([live] + ["\n".join(script_lines[f]) for f in fs])
 
     def runs_of(entry):
-        """(events run, destroyed instances, made objects, copies, activated objects, stopped instances) of the
-        entry's code (reach_parts), with each script and each function kept in a variable that it calls read for the
+        """(events run, destroyed instances, made objects, copies, activated objects, stopped instances, whether it
+        runs a function given by an expression: DISPATCH) of the entry's code (reach_parts), with each script and each function kept in a variable that it calls read for the
         instance it runs for (receivers(), functions()), not as the entry's own code: events_run(),
         destroyed_objects(), the objects whose instances it makes (create_targets), "?" for one it can't name,
         copied_objects(), activated_objects() and stopped_objects(). An object that a script's parameter names is
@@ -1408,7 +1409,9 @@ def analyze(texts, parents=None):
             followed = []
             pairs = receivers(live, script_lines, functions, m.group("obj") if m else None, followed)
             made = {"?" if isinstance(r, int) else r for r in create_targets(live, (), wrappers)}
+            any_function = bool(DISPATCH.search(reach_of(entry)))
             for kind, x in followed:
+                any_function |= bool(DISPATCH.search("\n".join(funcs[x][2] if kind == "script" else x)))
                 if kind == "script":
                     if x not in made_in:
                         made_in[x] = {r for r in create_targets("\n".join(funcs[x][2]), funcs[x][1], wrappers)
@@ -1417,7 +1420,7 @@ def analyze(texts, parents=None):
                 else:
                     made |= {"?" if isinstance(r, int) else r for r in create_targets("\n".join(x), (), wrappers)}
             runs_cache[entry] = (events_run(pairs), destroyed_objects(pairs), made, copied_objects(pairs),
-                                 activated_objects(pairs), stopped_objects(pairs))
+                                 activated_objects(pairs), stopped_objects(pairs), any_function)
         return runs_cache[entry]
 
     def chain_of(o):
@@ -1456,9 +1459,9 @@ def analyze(texts, parents=None):
 
     def traverse():
         """(events, unknown): the Draw-time events and everything they run right away, as (label, entry, owner:
-        whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED, HOOK_RUN or
-        TIME_OFF) what lists it with no line of its own to show, as (kind, what, where): instances and events it
-        can't name, runs of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera,
+        whose variables the code writes, trigger: whose presence), and per (drawing object, UNNAMED, ANY_FUNCTION,
+        HOOK_RUN or TIME_OFF) what lists it with no line of its own to show, as (kind, what, where): instances and
+        events it can't name, functions given by an expression, runs of obj_time's Pre-Draw or Post-Draw (HOOKED), where the patcher's calls move the camera,
         and code that stops obj_time (stopped_objects(), or destroys it), whose events put the shared camera back.
         Fills LAST_CREATES and LAST_ACTIVATES."""
         events, unknown = [], defaultdict(list)
@@ -1499,8 +1502,11 @@ def analyze(texts, parents=None):
                     todo.append((e, owner))
             while todo:
                 cur, owner = todo.pop(0)
-                run, destroyed, made_here, copied, activated, stopped = runs_of(cur)
+                run, destroyed, made_here, copied, activated, stopped, any_function = runs_of(cur)
                 activated_all |= activated
+                if any_function:
+                    unknown[(obj, ANY_FUNCTION)].append(("store", "call event",
+                                                         "a function given by an expression (%s)" % cur))
                 # an instance the code can't name that it destroys is listed below anyway
                 for target, spared in sorted(stopped | {(t, False) for t in destroyed if t != "?"}, key=str):
                     t = target or owner
@@ -1711,6 +1717,7 @@ DOT_READ = re.compile(r"(?:\b([A-Za-z_]\w*)|\])\s*\.\s*([A-Za-z_]\w*)")
 INHERITED = re.compile(r"\bevent_inherited\s*\(")
 # the labels of what lists a drawing object with no line of its own to show (analyze(), traverse())
 UNNAMED = "(instances the analysis can't name, used while %s draws)"
+ANY_FUNCTION = "(a function given by an expression, which could be any, run while %s draws)"
 HOOK_RUN = "(obj_time's Pre-Draw or Post-Draw, where the patcher moves the camera, run while %s draws)"
 TIME_OFF = "(obj_time, whose Post-Draw and Begin Step put the shared camera back, stopped while %s draws)"
 
@@ -1723,6 +1730,8 @@ METHOD_ARG = re.compile(r"\bmethod\s*\((?P<bind>.*?),\s*function\b")
 SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*"
                             r"((?:[A-Za-z_]\w*(?:\[(?:[^][\"'\n]|\[[^][\"'\n]*\])*\])*\s*\.\s*)*[A-Za-z_]\w*)"
                             r"\s*(?:,\s*|(?=\)))")
+# what direct_calls() leaves of them: the function comes from an expression, script_execute(k ? a : b)
+DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(")
 REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller

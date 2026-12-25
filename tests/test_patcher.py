@@ -1534,6 +1534,27 @@ class CameraRules(unittest.TestCase):
                       t["gml_Object_obj_v_Draw_0"])
         self.assertIn("obj_v", unsafe)
 
+    def test_the_cli_analyses_the_code_that_the_patcher_builds(self):
+        # the patcher puts its own calls in place of the game's before the analysis, and some of them change state
+        # where the game's don't (or did under a name the analysis has to know)
+        for call in ("game_restart();", "audio_pause_sound(snd);", "audio_sound_pitch(snd, 2);", "draw_self();"):
+            files = {"gml_Object_obj_v_Draw_0": "if (camerax() > 40)\n    %s" % call}
+            built, _, unsafe = self.rules({n: dp.prepare(n, text)[0] for n, text in files.items()})
+            out = self.run_cli(files, "obj_v\tobj_base\n", "--objects").stdout
+            self.assertEqual("obj_v" in unsafe, call != "draw_self();", call)
+            self.assertEqual("obj_v" in unsafe, re.search(r"^obj_v +\d+:", out, re.M) is not None, (call, out))
+
+    def test_a_replaced_call_still_changes_state_for_the_analysis(self):
+        effect = dp.camera_scan.ANY_EFFECT
+        checked = 0
+        for rx, new in dp.RULES:
+            old = re.sub(r"\\b|\(\?.*?\)|\\\(.*", "", rx.pattern)      # the name of the function that it replaces
+            self.assertRegex(old, r"^\w+$")
+            if effect.search(old + "("):
+                checked += 1
+                self.assertTrue(effect.search(new), "%s changes state, %s doesn't" % (old, new))
+        self.assertGreater(checked, 5)
+
     def test_the_cli_needs_the_object_parents_like_the_patcher(self):
         files = {"gml_Object_obj_v_Draw_0": "global.spot = camerax();"}
         for parents in (None, "obj_v obj_base\n"):
@@ -1748,6 +1769,22 @@ class CameraRules(unittest.TestCase):
             dp.export_check("PARENTS_FAIL disk full\nEXPORT_OK 3 entries, failed 0\n")
         self.assertIn("disk full", str(stop.exception))
         self.assertIn("other players", str(stop.exception))
+
+    def test_a_function_given_by_an_expression_in_drawing_code_keeps_it_off(self):
+        # it could be any function, also one that stores what it reads from the camera
+        scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
+                   "gml_GlobalScript_scr_run": "function scr_run()\n{\n    script_execute(\"scr_\" + global.name);\n}"}
+        for draw, unsafe_too in (("script_execute(k ? scr_a : scr_b);", True), ("script_execute(list[0]);", True),
+                                 ("script_execute_ext(asset_get_index(\"scr_a\"), [1]);", True),
+                                 ("method_call(k ? f : g, [1]);", True), ("scr_run();", True), ("held();", True),
+                                 ("draw_self();", False), ("draw_text(0, 0, \"script_execute(k ? a : b)\");", False)):
+            texts = {"gml_Object_obj_v_Draw_0": draw,
+                     "gml_Object_obj_v_Create_0": "held = function()\n{\n    script_execute(k ? scr_a : scr_b);\n};"}
+            _, _, unsafe = self.rules({**scripts, **texts})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, draw)
+        # outside drawing code the shared view is on
+        _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Step_0": "script_execute(k ? scr_a : scr_b);"})
+        self.assertEqual(dict(unsafe), {})
 
     def test_assignments_are_read_without_backtracking(self):
         cs = dp.camera_scan

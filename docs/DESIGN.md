@@ -554,10 +554,10 @@ even its own player. There are three answers, and each can be turned on or off:
   **The risk** is the drawing code itself: every Draw Begin, Draw and Draw End event, the other objects' Pre-Draw and
   Post-Draw events, and the user events and scripts they run read the own view, and some of them store what they
   compute into the game state. `patcher/camera_scan.py` finds those at build time (its docstring has the rules;
-  `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes;
-  like the patcher it needs the object parents, and `--partial` runs without them, which is then not the patcher's
-  decision) and the patcher acts on each. obj_time's own drawing code counts too, except its Post-Draw, where the
-  restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the user
+  `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes:
+  it rewrites the code as the patcher does before the analysis. Like the patcher it needs the object parents, and
+  `--partial` runs without them, which is then not the patcher's decision) and the patcher acts on each. obj_time's
+  own drawing code counts too, except its Post-Draw, where the restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the user
   events it runs (also through `with (obj_x)` blocks; `event_user(n)` with a number that is not written out can run
   any of them, so they all count), the events it runs through `event_perform()` (every one of the type where the
   number is not written out; a drawing event run that way, other than obj_time's Pre-Draw and Post-Draw (below), is
@@ -606,9 +606,9 @@ even its own player. There are three answers, and each can be turned on or off:
   object; for that a method is found by name, whichever object defines it, which errs on the side of listing. A
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
   holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
-  followed, nor is one that `script_execute()` or `method_call()` gets from an expression
-  (`script_execute(k ? a : b)`). A user event run on, or the destruction or creation of, an instance the analysis
-  can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
+  followed. Drawing code that runs one which `script_execute()` or `method_call()` gets from an expression
+  (`script_execute(k ? a : b)`) keeps the own camera off, because any function could run there. A user event run on,
+  or the destruction or creation of, an instance the analysis can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
   as in
   `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an
   object number the decompiler left as a number) lists the object too, since its events can't be looked up, and so

@@ -7,7 +7,8 @@ inheritance). The script only reads that folder and prints entry names, line num
 on your PC like the folder itself: don't paste it into issues.
 
 For every Draw-time event with a hit it prints the line, what kind of state it reaches and the decision, the same
-one the patcher makes (patcher/camera_scan.py, decide()):
+one the patcher makes (patcher/camera_scan.py, decide(), on the same code: the lines show the patcher's calls, such as
+dro_audio_is_playing(), in place of the game's):
   fix       the patcher rewrites that line so that it is computed from the shared camera
   unsafe    the object keeps the own camera off while it exists (also a line that would be fixed but can't be
             rewritten, for example two statements on one line)
@@ -25,6 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patcher"))
 import camera_scan as cs  # noqa: E402
+import dronline_patch  # noqa: E402
 
 
 def main():
@@ -32,7 +34,8 @@ def main():
     if len(args) != 1:
         sys.exit(__doc__)
     folder = args[0]
-    texts = cs.load_folder(folder)
+    # as the patcher analyses it: with its own calls in place of the game's (dro_game_restart(), dro_audio_pause(), ...)
+    texts = {name: dronline_patch.prepare(name, text)[0] for name, text in cs.load_folder(folder).items()}
     path = os.path.join(folder, "_object_parents.tsv")
     partial = None
     try:

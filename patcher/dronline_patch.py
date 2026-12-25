@@ -531,6 +531,19 @@ def rewrite(text):
     return text, total
 
 
+def prepare(name, src):
+    """(code, number of rewritten reads): an entry of the game as the build gets it, before the own camera's analysis
+    and the hooks that need the whole game. tools/scan_camera_draw.py analyses the same code."""
+    new, n = rewrite(src)
+    if name == HOOK_STEP:
+        # true = frozen while waiting for the others: the game's own Begin Step (input polling, global.time) is
+        # skipped too (dronline_wait in scr_dronline.gml)
+        new = "if (dronline_step())\n    exit;\n" + new
+    if name == HOOK_GUI:
+        new = new + "\ndronline_draw();\n"
+    return new, n
+
+
 def patch(a, work):
     """Steps 1 to 4 in the work folder."""
     code_dir = os.path.join(work, "code")
@@ -554,13 +567,7 @@ def patch(a, work):
     for name in sorted(names):
         path = os.path.join(code_dir, name + ".gml")
         src = open(path, encoding="utf-8").read()
-        new, n = rewrite(src)
-        if name == HOOK_STEP:
-            # true = frozen while waiting for the others: the game's own Begin Step (input polling, global.time) is
-            # skipped too (dronline_wait in scr_dronline.gml)
-            new = "if (dronline_step())\n    exit;\n" + new
-        if name == HOOK_GUI:
-            new = new + "\ndronline_draw();\n"
+        new, n = prepare(name, src)
         srcs[name] = src
         texts[name] = new
         calls += n
