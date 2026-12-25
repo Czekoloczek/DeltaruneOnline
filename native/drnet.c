@@ -74,7 +74,7 @@
  *   drnet_agent_state(json)                                       -> 1 (the game state for those replies)
  *   drnet_agent_bits()                                            -> once per input frame: the agent's action bits
  *                                                                    for it (0 when it has queued none)
- *   drnet_agent_stop()                                            -> 1 (closes the connection and the port: before
+ *   drnet_agent_stop()                                            -> 1 (closes the port and the connection: before
  *                                                                    a chapter change, for the next game process)
  *
  * Options: lag = extra one-way latency in ms added to every sent packet (testing), jitter = random extra
@@ -1290,7 +1290,7 @@ EXPORT double drnet_stop(void)
  * A TCP listener on 127.0.0.1 only, apart from the lockstep socket, speaking JSON lines with one agent at a time.
  * Its thread accepts the connection, reads lines and turns them into commands; it never touches the game.
  * The game thread does the rest through three calls from scr_dronline.gml (and drnet_agent_stop before a chapter
- * change, which closes the connection and the port for the game process that follows):
+ * change, which closes the port and the connection for the game process that follows):
  *
  *   drnet_agent_frame()   first thing in a game frame. Runs the waiting commands in the order they came: `input`
  *                         joins the input queue ("queued"), `clear` empties it ("cleared"). A `state` command and
@@ -1906,13 +1906,15 @@ static DWORD WINAPI agent_thread(LPVOID unused)
     char buf[4096];
     (void)unused;
     for (;;) {
-        fd_set rs, ws; struct timeval tv; SOCKET c; int n, i;
+        fd_set rs, ws; struct timeval tv; SOCKET c; int n, i, unread = 0;
         agent_lock();
         if (agent_quit) {
             /* Closed hard, with a reset: nothing of the connection may stay behind. Windows does not let the next
                game process listen on this port (SO_EXCLUSIVEADDRUSE) while a connection accepted here still lives,
                and a politely closed one lives until the agent closes its side too. */
             struct linger hard; hard.l_onoff = 1; hard.l_linger = 0;
+            /* The port first: an agent connects again as soon as its connection breaks, and must not land here. */
+            closesocket(agent_listen); agent_listen = INVALID_SOCKET;
             if (agent_conn != INVALID_SOCKET) {
                 setsockopt(agent_conn, SOL_SOCKET, SO_LINGER, (const char *)&hard, sizeof(hard));
                 closesocket(agent_conn); agent_conn = INVALID_SOCKET;
@@ -1922,7 +1924,6 @@ static DWORD WINAPI agent_thread(LPVOID unused)
                 closesocket(agent_bye[i]);
             }
             agent_nbye = 0;
-            closesocket(agent_listen); agent_listen = INVALID_SOCKET;
             agent_reset();
             agent_quit = 0;
             agent_unlock();
@@ -1945,18 +1946,21 @@ static DWORD WINAPI agent_thread(LPVOID unused)
         if (n <= 0) { agent_unlock(); continue; }
         if (c != INVALID_SOCKET) {
             if (FD_ISSET(c, &ws)) agent_flush();
-            /* The open connection first: when it has just closed, the next one is welcome in the same round.
+            /* The open connection first, also when select() only reported a new one: the agent may have closed this
+               one in the meantime, and then the next one is welcome in the same round.
                At most 256 KB per round, so the game thread never waits long for the lock. */
-            for (i = 0; FD_ISSET(c, &rs) && i < 64 && !agent_drop; i++) {
+            for (i = 0; i < 64 && !agent_drop; i++) {
                 n = recv(c, buf, sizeof(buf), 0);
                 if (n > 0) agent_feed(buf, n);
                 else if (n == 0) { agent_close("closed by the agent"); break; }
                 else { if (WSAGetLastError() != WSAEWOULDBLOCK) agent_close("connection error"); break; }
             }
+            unread = i == 64;
             agent_flush();
             if (agent_drop) agent_close(agent_drop);
         }
-        if (FD_ISSET(agent_listen, &rs)) agent_accept();
+        /* With more to read, nobody knows yet whether the open connection has ended: a new one waits for the next round. */
+        if (FD_ISSET(agent_listen, &rs) && (!unread || agent_conn == INVALID_SOCKET)) agent_accept();
         agent_unlock();
     }
     return 0;

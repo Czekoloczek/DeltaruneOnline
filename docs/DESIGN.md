@@ -413,8 +413,9 @@ the host and one on the client; not yet between two PCs or across a chapter chan
   step's last frames. A held sample has no frame yet, so its `done` waits until `assign()` has written it.
 - **Chapter change.** The new game process listens on the same port. The listener is exclusive
   (`SO_EXCLUSIVEADDRUSE`), and Windows keeps such a port busy while a connection accepted on it still lives. So
-  `dro_game_change` calls `drnet_agent_stop()`, which closes the connection with a reset and the port, and a
-  game that finds the port busy at its start tries again every second (`dronline_agent_poll`).
+  `dro_game_change` calls `drnet_agent_stop()`, which closes the port and then the connection with a reset, and a
+  game that finds the port busy at its start tries again every second (`dronline_agent_poll`). The port goes first
+  because an agent connects again as soon as its connection breaks, and must not get through to the old port.
 - **Who may connect.** Any program on the PC: there is no password, which is why the key is off by default. A
   browser is kept out by the first line: a connection that does not start with a JSON object, as every HTTP
   request does not, gets one error and is closed. The socket is not inheritable (see "The socket must not be
@@ -424,7 +425,8 @@ the host and one on the client; not yet between two PCs or across a chapter chan
 stands in for the game, calls the DLL in the order the GML does and moves a point with the input it gets. The
 script checks the replies and their order, about 45 kinds of refused command, the limits, `clear`, a second
 connection, input that ends with its connection, an HTTP request, the port closed and opened again while the
-agent still holds its old connection, replies of 300 KB, and, with a host and a client in lockstep, that `done`
+agent still holds its old connection, an agent that connects again right after closing (with the worst timing, which
+a busy computer only has now and then, and with up to 1 MB still unread), replies of 300 KB, and, with a host and a client in lockstep, that `done`
 shows exactly the frames of the input, also while the automatic delay grows and shrinks.
 
 ## Determinism hazards
