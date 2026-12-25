@@ -392,7 +392,7 @@ stands in for the game, calls the DLL in the order the GML does and moves a poin
 script checks the replies and their order, about 45 kinds of refused command, the limits, `clear`, a second
 connection, input that ends with its connection, an HTTP request, the port closed and opened again while the
 agent still holds its old connection, an agent that connects again right after closing (with the worst timing, which
-a busy computer only has now and then), replies of 300 KB, and, with a host and a client in lockstep, that `done`
+a busy computer only has now and then, and with up to 1 MB still unread), replies of 300 KB, and, with a host and a client in lockstep, that `done`
 shows exactly the frames of the input, also while the automatic delay grows and shrinks.
 
 ## Determinism hazards

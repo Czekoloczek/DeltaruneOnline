@@ -1898,7 +1898,7 @@ static DWORD WINAPI agent_thread(LPVOID unused)
     char buf[4096];
     (void)unused;
     for (;;) {
-        fd_set rs, ws; struct timeval tv; SOCKET c; int n, i;
+        fd_set rs, ws; struct timeval tv; SOCKET c; int n, i, unread = 0;
         agent_lock();
         if (agent_quit) {
             /* Closed hard, with a reset: nothing of the connection may stay behind. Windows does not let the next
@@ -1940,18 +1940,19 @@ static DWORD WINAPI agent_thread(LPVOID unused)
             if (FD_ISSET(c, &ws)) agent_flush();
             /* The open connection first, also when select() only reported a new one: the agent may have closed this
                one in the meantime, and then the next one is welcome in the same round.
-               At most 256 KB per round, so the game thread never waits long for the lock (an agent that closes with
-               more than that unread can still find itself refused once). */
+               At most 256 KB per round, so the game thread never waits long for the lock. */
             for (i = 0; i < 64 && !agent_drop; i++) {
                 n = recv(c, buf, sizeof(buf), 0);
                 if (n > 0) agent_feed(buf, n);
                 else if (n == 0) { agent_close("closed by the agent"); break; }
                 else { if (WSAGetLastError() != WSAEWOULDBLOCK) agent_close("connection error"); break; }
             }
+            unread = i == 64;
             agent_flush();
             if (agent_drop) agent_close(agent_drop);
         }
-        if (FD_ISSET(agent_listen, &rs)) agent_accept();
+        /* With more to read, nobody knows yet whether the open connection has ended: a new one waits for the next round. */
+        if (FD_ISSET(agent_listen, &rs) && (!unread || agent_conn == INVALID_SOCKET)) agent_accept();
         agent_unlock();
     }
     return 0;

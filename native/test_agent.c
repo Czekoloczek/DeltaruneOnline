@@ -12,11 +12,11 @@
  * it applies the input of every player: right/left move x, down/up move y, and the presses of confirm, cancel and
  * menu are counted (a button held for several frames is one press). The state says where that got every player:
  *   {"frame":120,"mode":"solo","player":1,"delay":0,"delay_grown":0,"delay_shrunk":0,"restarts":0,"start_tries":0,
- *    "players_pos":[{"player":1,"x":30,"y":0,"confirm":2,"cancel":0,"menu":0}],"pad":""}
+ *    "late_rounds":0,"players_pos":[{"player":1,"x":30,"y":0,"confirm":2,"cancel":0,"menu":0}],"pad":""}
  * It ends when a player holds all seven buttons in one frame, when the other side leaves, or after 5 minutes.
  * When the local player holds all four directions in one frame, it does what a chapter change does to the Agent
  * API: drnet_agent_stop, and then drnet_agent_start on the same port, tried every second like dronline_agent_poll
- * ("restarts" and "start_tries" in the state count them).
+ * ("restarts" and "start_tries" in the state count them; "late_rounds": see late_select).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -164,8 +164,8 @@ int main(int argc, char **argv)
         if (!agent_on && agent_port > 0 && f % 30 == 15) { tries++; agent_on = agent_start(agent_port) != 0; }
         if (agent_frame()) {
             n = sprintf(state, "{\"frame\":%d,\"mode\":\"%s\",\"player\":%d,\"delay\":%g,\"delay_grown\":%d,\"delay_shrunk\":%d,"
-                        "\"restarts\":%d,\"start_tries\":%d,\"players_pos\":[",
-                        f, mode, me, online ? delay() : 0.0, grown, shrunk, restarts, tries);
+                        "\"restarts\":%d,\"start_tries\":%d,\"late_rounds\":%ld,\"players_pos\":[",
+                        f, mode, me, online ? delay() : 0.0, grown, shrunk, restarts, tries, (long)late_rounds);
             for (p = 1; p <= players; p++)
                 n += sprintf(state + n, "%s{\"player\":%d,\"x\":%ld,\"y\":%ld,\"confirm\":%ld,\"cancel\":%ld,\"menu\":%ld}",
                              p > 1 ? "," : "", p, x[p], y[p], confirm[p], cancel[p], menu[p]);
@@ -191,7 +191,6 @@ int main(int argc, char **argv)
         used = now_ms() - tf;
         if (used < 1000.0 / fps) Sleep((DWORD)(1000.0 / fps - used + 0.5));
     }
-    if (real_select) printf("late rounds: %ld\n", (long)late_rounds);
     printf("%s done: %d frames, player %d at %ld %ld\n", mode, f, me, x[me], y[me]);
     if (online) stop();
     return 0;

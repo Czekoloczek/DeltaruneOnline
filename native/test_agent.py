@@ -21,7 +21,6 @@ builds the real state is not part of this: it needs the game. Used by tools/veri
 """
 import json
 import os
-import re
 import select
 import shutil
 import socket
@@ -446,14 +445,24 @@ def reconnect(tmp):
     port = free_port()
     game = Game(tmp, "solo", port, fps=200, late=1)
     connect(game, port).close()
-    for i in range(10):
-        r = Raw(port)       # refused with "another agent is connected" if the game missed the last close
-        r.state()
-        if i % 3:
+    late = [0] * 4                                      # reconnects of each kind that really had the worst timing
+    r = Raw(port)
+    seen = r.state()["late_rounds"]
+    for i in range(12):
+        kind = i % 4                                    # 0: closed with nothing on the way
+        if kind in (1, 2):
             r.send({"cmd": "state"})                    # 1: closed with a command the game has not read yet
-        if i % 3 == 2:
-            select.select([r.sock], [], [], 10)         # 2: closed with a reply nobody read, which sends a reset
+        if kind == 2:                                   # 2: closed with a reply nobody read, which sends a reset
+            check(select.select([r.sock], [], [], 10)[0], "the game did not answer, so no reply was left unread", game.output())
+        if kind == 3:                                   # 3: closed with more than the game reads in one round
+            r.sock.sendall(b"\n" * 1000000)
         r.close()
+        r = Raw(port)       # refused with "another agent is connected" if the game missed the last close
+        now = r.state()["late_rounds"]
+        late[kind] += now > seen
+        seen = now
+    r.close()
+    check(all(late), "the worst timing was missing for one kind of close, so this tested nothing", late)
     first, second = Raw(port), Raw(port)
     first.state()
     reply = second.read()
@@ -465,8 +474,6 @@ def reconnect(tmp):
     print("  ok: a new connection right after the last one is welcome, a second one at the same time is not")
     test_chapter_change(port, game)
     quit_game(port, game)
-    late = re.search(r"late rounds: (\d+)", game.output())
-    check(late and int(late.group(1)) > 0, "the worst timing was never there, so this tested nothing", game.output())
 
 
 # ---- long replies ----
