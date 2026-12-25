@@ -110,7 +110,9 @@ process sends nothing, so the 10 s timeout remains for those.
 for that player, and only once everybody is in; a client takes them only from the host. Otherwise a game of an earlier
 session that is still closing would end the new one with its goodbye. A client repeats its hash of frame 0, which it
 sent before it was connected. If two games say `HELLO` with the same player number, the one that is here keeps it as
-long as it goes on calling, and the host's waiting screen says that two players use the same number.
+long as it goes on calling, and the host's waiting screen says that two players use the same number. The number is a
+setting and proves nothing: there are no passwords, so any game with the same build that can reach the host's port can
+take a free place. The network between the players should be private, such as a WireGuard VPN.
 
 **Leaving before everybody is there** (issue #58). With 3 players the host welcomes nobody until both clients have
 said `HELLO`, so a client can leave while the host still waits for the other one. If the host went on counting it, it
@@ -125,10 +127,11 @@ who is gone, so for 2 s after a `LEAVE` the host ignores `HELLO` from that addre
 of them; a game that starts again gets a new port. A client sends `LEAVE` only once it has said `HELLO`, so the Game
 End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. A `LEAVE`
 that crosses the host's `WELCOME` arrives when the host already plays, also with 2 players; it counts as a goodbye
-without input, so the host stops at once and tells the others. Protocol-5 builds from
-before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol change. What remains is a
-client that crashes in the 2 s before the last player arrives, and a `HELLO` from before a `LEAVE` that arrives more
-than 2 s late.
+without input, so the host stops at once and tells the others who left. A client whose `WELCOME` got lost hears only
+that goodbye: it stops waiting then, because the host's port closes and nothing answers its `HELLO` any more.
+Protocol-5 builds from before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol
+change. What remains is a client that crashes in the 2 s before the last player arrives, and a `HELLO` from before a
+`LEAVE` that arrives more than 2 s late.
 
 Neither `delay` nor `maxdelay` can be more than 7 frames: a packet repeats the last 16 frames, and after a lost packet
 that covers what the others may still miss only while two machines' delays add up to 14 at most.
@@ -285,8 +288,9 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
   without a word (`test_drnet … lobby` / `lobby-crash`). The host's count of players (`drnet_lobby`) must drop back,
   the host must wait for a new player 2 instead of starting with player 3 alone, and all three must end in sync.
 - `python3 native/test_packets.py`: a script plays the missing side and sends what a normal game does not send: a
-  stranger's goodbye, input and hash, a `LEAVE` that crosses `WELCOME`, two games with the same player number, a
-  host's goodbye that overtakes another player's last input, and a delay setting above the limit.
+  stranger's goodbye, input and hash, a `LEAVE` that crosses `WELCOME` (with 3 players also when a `WELCOME`
+  gets lost), two games with the same player number, a host's goodbye that overtakes another player's last input, and
+  a delay setting above the limit. It also compares the input that the host passes on with what was sent.
 - `python3 native/test_agent.py [solo] [long] [online]`: the Agent API of the DLL, with `test_agent.exe` standing
   in for the game (see "Agent API" below). About a minute; CI runs it on Linux under Wine and on Windows.
   `tests/test_agent_client.py`, among the unit tests, covers `tools/agent_client.py` without a game or a network

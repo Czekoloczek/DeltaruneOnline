@@ -313,12 +313,13 @@ static void stamp(input_pkt *k, int dest)
     }
 }
 
-/* Send player p's last WINDOW known frames ending at `last` to everyone who should get them. straight: past the test
- * latency queue, as a goodbye goes. */
+/* Send player p's last WINDOW known frames ending at `last` to everyone who should get them. A player who left without
+ * any input (LEAVE that crossed WELCOME) goes out as a BYE without frames, so that the others name the right player.
+ * straight: past the test latency queue, as a goodbye goes. */
 static void send_frames(int p, int32_t last, int straight)
 {
     input_pkt k; int32_t first = last - WINDOW + 1; int i;
-    if (last < 0) return;
+    if (last < 0 && !gone[p]) return;
     if (first < 0) first = 0;
     memset(&k, 0, sizeof(k));
     fill_hdr(&k.h, gone[p] ? T_BYE : T_INPUT, p);   /* the host keeps relaying a player who left as BYE */
@@ -781,6 +782,15 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
             bye_last[k->h.player] = k->count ? (int32_t)(k->first + k->count - 1) : -1;
             bye_us[k->h.player] = now;
             logm("player %d said goodbye (last frame %d)", k->h.player, bye_last[k->h.player]);
+            /* The host says goodbye only to players of its session, so this client was welcomed, but its WELCOME got
+               lost. The host closes its port now and answers no HELLO any more: stop waiting for it. */
+            if (!is_host && !connected && !connect_err && k->h.player == 1) {
+                int q, who = 1;
+                for (q = 2; q <= players; q++) if (gone[q]) who = q;     /* whose goodbye ended the session */
+                connect_err = 1;
+                left_status(who);
+                logm("the session ended before WELCOME arrived: %s", status);
+            }
         }
         SetEvent(ev_input);
     } else if (h->type == T_HASH && len >= (int)sizeof(hash_pkt)) {
@@ -910,7 +920,7 @@ static int send_bye(void)
     if (sock == INVALID_SOCKET) return 0;
     if (!connected) {
         hdr_t lv;
-        if (is_host || !have_peer[1] || connect_err || !said_hello) return 0;   /* refused, or never called */
+        if (is_host || !have_peer[1] || connect_err || !said_hello) return 0;   /* refused, host gone, or never called */
         fill_hdr(&lv, T_LEAVE, me);
         for (r = 0; r < 3; r++) raw_send(&peer[1], &lv, sizeof(lv));
         logm("not connected yet: told the host this player leaves (LEAVE)");

@@ -7,12 +7,13 @@ test_drnet.exe is the game on one side or on both; this script is the rest and s
 
   stranger   while a host waits and plays, another program sends it player 2's goodbye, wrong input and a wrong
              hash, as a game of an earlier session does when it closes late: the session must not notice
-  crossed    a client leaves just as the host welcomes it: the host stops at once, not after 10 s
+  crossed    a client leaves just as the host welcomes it: the host stops at once, not after 10 s; with 3 players the
+             third one stops too and names the player who left, also when its WELCOME got lost
   number     two games are player 2: the one that was there first keeps the place
   overtaken  3 players: the host's goodbye arrives before another player's last input: the client still plays its
              last frame, and when that input never comes, it gives up well before the 10 s timeout
-  relay      3 players: the host's goodbye goes out together with the other players' last input
-  delay      a delay setting that is too long for the resend window is cut, and the session runs
+  relay      3 players: the host's goodbye goes out together with the other players' last input, unchanged
+  delay      a delay setting that is too long for the resend window is cut to 7 frames, and the session runs
 
 On Linux the game runs under Wine, on Windows natively. Needs native/build (sh native/build.sh). Used by
 tools/verify.sh and .github/workflows/tests.yml.
@@ -55,10 +56,11 @@ def hdr(kind, player, players):
     return HDR.pack(0x44524F4E, kind, player, players, PROTO)
 
 
-def frames(player, players, first, bits, kind=INPUT):
+def frames(player, players, first, bits, kind=INPUT, aux=()):
     """An input packet (or a goodbye) with one player's input from frame `first` on."""
-    pad = [0] * (WINDOW - len(bits))
-    return hdr(kind, player, players) + BODY.pack(1, 0, 0, 0, first, len(bits), *bits, *pad, *([0] * WINDOW))
+    count, pad = len(bits), [0] * WINDOW
+    bits, aux = (list(bits) + pad)[:WINDOW], (list(aux) + pad)[:WINDOW]
+    return hdr(kind, player, players) + BODY.pack(1, 0, 0, 0, first, count, *bits, *aux)
 
 
 def parse(data):
@@ -68,6 +70,29 @@ def parse(data):
         return kind, player, None, 0
     body = BODY.unpack_from(data, HDR.size)
     return kind, player, body[4], body[5]
+
+
+def content(data):
+    """{frame: (bits, aux)} of an input packet or a goodbye."""
+    body = BODY.unpack_from(data, HDR.size)
+    first, count = body[4], body[5]
+    return {first + i: (body[6 + i], body[6 + WINDOW + i]) for i in range(count)}
+
+
+def sample(player, frame):
+    """The input that this script sends for a player: different for every player and frame."""
+    return player << 8 | frame & 0xFF, player * 1000 + frame
+
+
+def game_sample(player, frame):
+    """The input of test_drnet.exe (bits_for and drnet_set_aux in test_drnet.c)."""
+    bits = ((frame * 2654435761 + player * 40503) & 0xFFFFFFFF) >> 7 & 0x7FF
+    return bits, 0 if frame % 37 else 100000 + frame * 3 + player
+
+
+def samples(player, players, first, count):
+    bits, aux = zip(*(sample(player, first + i) for i in range(count)))
+    return frames(player, players, first, bits, aux=aux)
 
 
 class Peer:
@@ -182,6 +207,49 @@ class Test:
         code, out = self.end(host)
         took = time.monotonic() - begin
         check("left the game" in out and took < 5, f"the host needed {took:.1f} s to notice that the client left", out)
+        self.cleanup()
+
+        host = self.game("host", 3, 1, 60)                  # 3 players: the host tells the third one who left
+        two, three = self.peer(), self.peer()
+        got = {two: False, three: False}
+        end = time.monotonic() + 20
+        while not all(got.values()) and time.monotonic() < end:
+            for p, n in ((two, 2), (three, 3)):
+                if not got[p]:
+                    p.send(self.hello(n, 3))
+                data, _ = p.recv()
+                if data and parse(data)[0] == WELCOME:
+                    got[p] = True
+                    if p is two:
+                        two.send(hdr(LEAVE, 2, 3))
+        check(all(got.values()), "the host did not welcome both clients")
+        byes = []
+        end = time.monotonic() + 5
+        while 1 not in byes and time.monotonic() < end:
+            data, _ = three.recv()
+            if data and parse(data)[0] == BYE:
+                byes.append(parse(data)[1])
+        check(2 in byes and 1 in byes, "the host did not tell player 3 that player 2 left before its own goodbye", byes)
+        out = self.end(host)[1]
+        check("player 2 left the game" in out, "the host names the wrong player", out)
+        self.cleanup()
+
+        host = self.peer(PORT)                              # WELCOME got lost: only the goodbyes arrive
+        client = self.game("client", 3, 3, 60)
+        to = None
+        end = time.monotonic() + 20
+        while to is None and time.monotonic() < end:
+            data, addr = host.recv()
+            if data and parse(data)[0] == HELLO:
+                to = addr
+        check(to, "the client did not say HELLO")
+        host.send(frames(2, 3, 0, [], BYE), to)
+        host.send(frames(1, 3, 0, [1], BYE), to)
+        begin = time.monotonic()
+        code, out = self.end(client)
+        took = time.monotonic() - begin
+        check("connect failed: player 2 left the game" in out and took < 5,
+              f"the client that was never welcomed needed {took:.1f} s to stop", out)
 
     def number(self):
         host = self.game("host", 3, 1, 60)
@@ -265,18 +333,21 @@ class Test:
             time.sleep(0.05)
         check(all(got.values()), "the host did not welcome both clients")
         for first in (0, 16, 32):
-            three.send(frames(3, 3, first, [2] * WINDOW))
+            three.send(samples(3, 3, first, WINDOW))
         known, sent, start = -1, -1, time.monotonic()
         while time.monotonic() - start < 15:
             now = int((time.monotonic() - start) * 30)      # player 2 plays at 30 fps, so its last input is fresh
             if now > sent:
                 sent = now
                 first = max(0, sent - WINDOW + 1)
-                two.send(frames(2, 3, first, [1] * (sent - first + 1)))
+                two.send(samples(2, 3, first, sent - first + 1))
             data, _ = three.recv()
             if not data:
                 continue
             kind, player, first, count = parse(data)
+            if kind in (INPUT, BYE):
+                right = {f: (sample if player == 2 else game_sample)(player, f) for f in range(first, first + count)}
+                check(content(data) == right, f"the host sent wrong input of player {player}", content(data), right)
             if player == 2 and kind in (INPUT, BYE):
                 known = max(known, first + count - 1)
             if player == 1 and kind == BYE:
@@ -288,6 +359,19 @@ class Test:
         self.end(host)
 
     def delay(self):
+        host = self.game("host", 2, 1, 40, 0, 20)
+        c = self.peer()
+        check(self.welcomed(c, 2, 2), "the host did not welcome the client")
+        data = None
+        end = time.monotonic() + 5
+        while not (data and parse(data)[0] == INPUT) and time.monotonic() < end:
+            data, _ = c.recv()
+        # the first packet holds the input of frame 0 and of every frame of the delay
+        check(data and parse(data)[2:] == (0, 8), "delay=20 is not cut to 7 frames", data and parse(data))
+        c.send(frames(2, 2, 0, [], BYE))
+        self.end(host)
+        self.cleanup()
+
         host = self.game("host", 2, 1, 40, 0, 20)
         time.sleep(1)
         client = self.game("client", 2, 2, 40, 0, 20)
