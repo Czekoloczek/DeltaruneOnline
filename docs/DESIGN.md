@@ -255,6 +255,10 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
     settings), the obj_heart hooks and the immortal SOUL guards, including "all or nothing" when the game's
     code looks different, and the faint SOULs of the other players (which heart a draw belongs to, nothing
     but the alpha changes). The GML snippets are written for the tests and only imitate the game's code.
+  - `tests/test_camera_scan.py`: the own camera (`patcher/camera_scan.py`): which drawing code gets the shared camera,
+    which objects keep the own one off, and the hooks that switch between the two, on snippets of the same kind. A
+    file of its own because the whole-repository DeepSeek review (`tools/deepseek_review.py`) skips any file with
+    more than 150 000 characters.
   - `tests/test_consistency.py`: every function the patcher points the game at exists in `gml/scr_dronline.gml`,
     and every `drnet_*` call is exported by `native/drnet.c` and registered in `add_extension.csx` with the same
     types, with no function of more than 4 arguments taking a string (the pitfalls below). Every option the GML
