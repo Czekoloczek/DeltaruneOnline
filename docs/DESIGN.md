@@ -334,8 +334,10 @@ keyboard and gamepad. Settings in `[online]` (host, client and solo):
 (`wait 3s`, `tap confirm 2 15`, `20 right`, `10 up+cancel`; see the tool's help), `dump` turns a recording back into
 text. To replay a two-player session: record it with the same `delay=<frames>` on every machine (`delay=auto`
 picks the delay from the ping, and a different delay moves every input), then give each machine its own
-recording as `script=` with that delay and the same saves and seed. The status line shows `script n/total` and
-`REC`, and `drnet.log` notes when the script starts and ends.
+recording as `script=` with that delay and the same saves and seed. The recording holds only the input, so the host
+also needs the `leash` and `immortal` values it had then: both change what the same input does, and the line
+`connected at frame ...` in each `drnet.log` of the recorded session names them. The status line shows
+`script n/total` and `REC`, and `drnet.log` notes when the script starts and ends.
 
 A script covers one launch of the chapter: after a chapter change the new process starts it from the top again.
 The launcher itself is not patched, so a test without people starts Chapter 5 directly, in `chapter5_windows`:
@@ -609,11 +611,13 @@ even its own player. There are three answers, and each can be turned on or off:
   well (`marker = cameray()` in `scr_spawn_at`). Where such a function reads or moves the camera, that lists the
   object; for that a method is found by name, whichever object defines it, which errs on the side of listing. A
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
-  holds whatever each call passes; `self.arg0` is the instance's variable), or kept in an array or a struct, is not
-  followed. Drawing code that runs one which `script_execute()` or `method_call()` gets from an expression
-  (`script_execute(k ? a : b)`), or that calls one straight from an array or from what another call returns
-  (`list[0]()`, `pick()()`), or through a parameter (`arg0()`, also after `f = arg0`, by the name of the variable),
-  keeps the own camera off, because any function could run there. A user event run on,
+  holds whatever each call passes; `self.arg0` is the instance's variable), kept in an array or a struct, or returned
+  by a call and kept in a variable (`f = pick()`) is not followed. A variable that gets one of several
+  (`f = k ? scr_x : scr_y`, `f = g ?? scr_x`) can hold each of them. Drawing code that runs one which
+  `script_execute()` or `method_call()` gets from an expression (`script_execute(k ? a : b)`), or that calls
+  one straight from an array or from what another call returns (`list[0]()`, `pick()()`), or through a parameter
+  (`arg0()`, also after `f = arg0` and `g = f ?? scr_x`, by the name of the variable), or that calls a local variable
+  named like a script, keeps the own camera off, because any function could run there. A user event run on,
   or the destruction or creation of, an instance the analysis can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
   as in
   `var obj_t = obj_sun; with (obj_t) ...`, since it holds whatever was put into it and not that object; `other`, an

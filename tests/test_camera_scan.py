@@ -1587,6 +1587,56 @@ class CameraRules(unittest.TestCase):
         _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Step_0": "scr_run(scr_a);"})
         self.assertEqual(dict(unsafe), {})
 
+    def test_a_variable_that_got_one_of_several_functions(self):
+        # each function that a ?? b and k ? a : b can give counts, at every step on the way to the call
+        safe = script("scr_safe", "", "    draw_self();\n")
+        scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
+                   "gml_GlobalScript_scr_safe": safe, "gml_GlobalScript_scr_b": safe.replace("scr_safe", "scr_b")}
+        for body, unsafe_too in (("var _f = arg0;\nvar _g = _f ?? scr_safe;\n_g();", True),
+                                 ("var _f = arg0;\nvar _g = k ? scr_safe : (j ? _f : scr_b);\n_g();", True),
+                                 ("var _f = arg0;\nvar _g = method(self, k ? _f : scr_safe);\n_g();", True),
+                                 ("_g = k ? scr_safe : method(self, arg0);\n_g();", True),
+                                 ("var _g = k ? scr_a : scr_safe;\n_g();", True),
+                                 ("var _g = method(self, scr_safe) ?? method(self, scr_a);\n_g();", True),
+                                 ("_g = k ? j ? scr_a : scr_b : scr_safe;\n_g();", True),
+                                 ("var _g = arg0 ? scr_safe : scr_b;\n_g();", False),
+                                 ("_g = scr_a ? scr_safe : scr_b;\n_g();", False),
+                                 ("var _g = arg0 ?? 5;\ndraw_text(_g, (_g), 0);", False)):
+            run = script("scr_run", "arg0", "".join("    " + line + "\n" for line in body.split("\n")))
+            _, _, unsafe = self.rules({**scripts, "gml_GlobalScript_scr_run": run,
+                                       "gml_Object_obj_v_Draw_0": "scr_run(scr_a);"})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, body)
+        # a function made inside the choice, in another event than the one that calls it
+        made = "\n{\n    global.spot = camerax();\n}"
+        for create, unsafe_too in (("g = k ? scr_safe : function()" + made + ";", True),
+                                   ("g = k ? scr_safe : method(self, function()" + made + ");", True),
+                                   ("g = k ? scr_safe : scr_b;", False)):
+            _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Create_0": create, "gml_Object_obj_v_Draw_0": "g();"})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, create)
+
+    def test_a_function_for_an_instance_from_a_choice_is_bound_like_any_other(self):
+        # method() inside a choice binds only that function; around the choice it binds each of them
+        cs = dp.camera_scan
+        for value, expected in (("scr_x", [(None, "scr_x")]), ("(k ? a : b)", [(None, "a"), (None, "b")]),
+                                ("k ? method(obj_b, a) : self.f", [("obj_b", "a"), (None, "self.f")]),
+                                ("method(obj_b, a ?? method(self, b))", [("obj_b", "a"), ("obj_b", "b")]),
+                                ("i == 1 ? a : l[? k] ?? c", [(None, "a"), (None, "l[? k]"), (None, "c")]),
+                                ("f(a ?? b, k ? c : d)", [(None, "f(a ?? b, k ? c : d)")])):
+            self.assertEqual(cs.function_values(value), expected, value)
+
+    def test_a_local_variable_named_like_a_script_hides_the_script(self):
+        scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
+                   "gml_GlobalScript_scr_b": script("scr_b", "", "    draw_self();\n")}
+        for body, draw, unsafe_too in (("    var scr_b = arg0;\n    scr_b();\n", "scr_run(scr_a);", True),
+                                       ("    var scr_b = scr_a;\n    scr_b();\n", "scr_run();", True),
+                                       ("    draw_self();\n", "var scr_b = scr_a;\nscr_b();", True),
+                                       # scr_run's variable is not the script that the drawing code calls
+                                       ("    var scr_b = arg0;\n    draw_text(scr_b, (scr_b), 0);\n",
+                                        "scr_run(1);\nscr_b();", False)):
+            _, _, unsafe = self.rules({**scripts, "gml_GlobalScript_scr_run": script("scr_run", "arg0", body),
+                                       "gml_Object_obj_v_Draw_0": draw})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, body + draw)
+
     def test_assignments_are_read_without_backtracking(self):
         cs = dp.camera_scan
         self.assertIsNone(cs.match_assign("A[" + "][" * 50000))
