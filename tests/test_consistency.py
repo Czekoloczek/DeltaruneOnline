@@ -68,6 +68,7 @@ class PatcherTargetsExist(unittest.TestCase):
         targets = {re.match(r"(\w+)\(", repl).group(1) for _, repl in dp.RULES}
         targets |= {re.match(r"(\w+)\(", repl).group(1) for repl in dp.VAR_RULES.values()}
         targets |= {repl for _, repl in dp.REF_RULES}
+        targets |= {re.search(r"(dro_\w+)\(", repl).group(1) for _, repl in dp.SLOT_RULES}
         missing = sorted(t for t in targets if t not in GML_FUNCS)
         self.assertEqual(missing, [], "rewrite rules point at functions missing from gml/scr_dronline.gml")
         for var, repl in dp.VAR_RULES.items():
@@ -99,7 +100,7 @@ RETURNS_VALUE = {
     "mouse_wheel_down", "window_mouse_get_x", "window_mouse_get_y", "device_mouse_x", "device_mouse_y",
     "device_mouse_x_to_gui", "device_mouse_y_to_gui",
     "device_mouse_check_button", "device_mouse_check_button_pressed", "device_mouse_check_button_released",
-    "audio_sound_length", "video_get_status", "video_get_position", "video_get_duration",
+    "audio_sound_length", "audio_destroy_stream", "video_get_status", "video_get_position", "video_get_duration",
     "ds_map_find_value",            # only ds_map_find_value(async_load, "type")
     "scr_get_video_ini_value",      # the game's own script
 }
@@ -135,8 +136,11 @@ def gml_body(name):
 
 
 def rule_pairs():
-    """(engine function, dro_* function) for every rewrite rule."""
-    return [(re.match(r"\\b(\w+)", rx.pattern).group(1), re.match(r"(\w+)\(", repl).group(1)) for rx, repl in dp.RULES]
+    """(engine function, dro_* function) for every rewrite rule. The slot rules replace the same keyboard functions,
+    also inside the game's wrapper (sunkus_kb_check)."""
+    pairs = [(re.match(r"\\b(\w+)", rx.pattern).group(1), re.match(r"(\w+)\(", repl).group(1)) for rx, repl in dp.RULES]
+    return pairs + [(re.match(r"\\b(?:sunkus_kb|keyboard)(_\w+)", rx.pattern).group(1).join(("keyboard", "")),
+                     re.search(r"(dro_\w+)\(", repl).group(1)) for rx, repl in dp.SLOT_RULES]
 
 
 def var_pairs():

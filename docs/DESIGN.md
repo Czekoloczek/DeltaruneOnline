@@ -31,11 +31,15 @@ it loads ("Unable to find function", seen in the first build of this change).
 1. Every machine reads **its own** keyboard and gamepad and turns them into **action bits** of its local
    player, using its own key config (bit 0 down, 1 right, 2 up, 3 left, 4 confirm, 5 cancel, 6 menu,
    7 teleport, 8–10 F1–F3).
-2. The bits of all players are combined into a **virtual keyboard**: player *p*'s action *a* presses
-   `global.input_k[base_p + a]`. All virtual gamepads report "disconnected", so the game and the mod
-   only ever see the virtual keyboard.
-3. The patcher rewrites every built-in input read to the `dro_*` functions, which answer from the
-   virtual keyboard (or pass through to the real device when the online mode is off).
+2. Where the game asks for a key by its slot in the key table (`sunkus_kb_check(global.input_k[200])`), the
+   patcher passes the slot on (`dro_slot_check(200)`), and the answer comes straight from the action bits of the
+   slot's player. The key itself plays no part in it, so two players may have the same key (player 1 on WASD, which
+   is also player 2's default). The key config should still be the same on every machine (see "Session start"): the
+   virtual keyboard below is keyed by it, and dialogue shows the names of the keys.
+3. For every other question about the keyboard, the bits of all players are combined into a **virtual keyboard**:
+   player *p*'s action *a* presses `global.input_k[base_p + a]`. All virtual gamepads report "disconnected".
+   The patcher rewrites every built-in input read to the `dro_*` functions, which answer from it (or pass through
+   to the real device when the online mode is off).
 4. `randomize()` / `randomise()` becomes `dro_randomize()`, which seeds every machine with the same seed and, like
    `randomize()`, returns it: the game may use the value (Chapter 5's canopy shadows seed the generator with it again).
    Every `dro_*` stand-in for an engine function that returns a value must return one online too;
@@ -253,9 +257,10 @@ folder change gameplay and are easy to forget when the transfer is automated:
 - **`keyconfig_mod.ini`**, the Local Multiplayer settings: `SHARE_INV` (shared inventory), `EASIER_BOSS`,
   `OLD_RHYTHM` (old rhythm game), `PREF_RALSEI`, `P2_FEATHER_INVERT` / `P3_FEATHER_INVERT`. Colours and
   controller numbers are local only. `PLAYER_AMOUNT` does not need copying: online, the player count comes from
-  `players` in `dronline.ini`. It is set when the network starts, and the patcher turns the mod's reads of
-  `PLAYER_AMOUNT` (new game, loading a save, the config menu) into `dro_ini_player_amount`, which returns the
-  session's count. F1–F3 still change it during play; they travel as input, so every machine applies them.
+  `players` in `dronline.ini`. The mod sets it whenever it starts or loads a game, first to its own default of 3 and
+  then from this file, if there is one. The patcher turns the default into `dro_player_amount` and the reads into
+  `dro_ini_player_amount`, and both return the session's count, so a PC without the file plays with it too.
+  F1–F3 still change it during play; they travel as input, so every machine applies them.
 - **`true_config.ini`**, which holds the language (`LANG`). English and Japanese text have different lengths, so
   dialogue would end on different frames. Without the file the game picks the language from the OS locale, so a
   Japanese Windows starts in Japanese.
@@ -543,7 +548,9 @@ machine (this caused a 1-pixel desync in the intro), so online every audio state
 lockstep frame counter: position = offset + frames since start / 30 × pitch, with pause, resume, stop,
 set-position and pitch tracked per sound instance. The real sound still plays normally. A sound that ends on its
 own is dropped from that table 10 s later (checked every 300 frames, the same on every machine), so the table
-does not grow with every text sound and step of a long session.
+does not grow with every text sound and step of a long session. Music that the game frees without stopping it
+(`audio_destroy_stream`, for example after a door has faded it out) leaves the table at once
+(`dro_audio_destroy_stream()`): a loop has no end of its own, and rooms start their music only when none plays.
 
 `audio_sound_length` of a playing sound comes from that table too (`dro_audio_length()`): a sound that has ended is
 unknown to the audio device, and each machine's device ends it at its own time.
@@ -583,3 +590,6 @@ video): the same, with and without 80 ms. Windows: the video shows in both copie
 the port needs its length in `dronline_video_length()`.
 
 Local-only keys (`Esc` held to quit, `F4` fullscreen) read the real keyboard; they do not change game state.
+Only these two questions do: a newly pressed `Esc` and the Windows key (`keyboard_key`) also cancel in the mod's key
+settings, which every machine must do in the same frame, so there they count as not pressed. Online those settings
+can only give an action a key that some player already uses, because no other key is sent.

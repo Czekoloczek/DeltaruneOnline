@@ -106,6 +106,8 @@ function dronline_init()
     global.dro_held = array_create(256, 0);
     global.dro_prev = array_create(256, 0);
     global.dro_supp = array_create(256, 0);
+    global.dro_slots = array_create(4, 0);      // every player's action bits in this frame and the one before (dro_slot_check)
+    global.dro_slots_prev = array_create(4, 0);
     global.dro_bits = array_create(4, 0);
     global.dro_rec = -1;
     global.dro_rec_pos = 0;
@@ -172,8 +174,9 @@ function dronline_init()
             global.dro_on = false;
             return;
         }
-        // The session decides the Local Multiplayer player count, not each machine's keyconfig_mod.ini
-        // (the game read it at startup; later reads go through dro_ini_player_amount).
+        // The session decides the Local Multiplayer player count, not each machine's keyconfig_mod.ini.
+        // The mod sets it again whenever it starts or loads a game: from its own default (dro_player_amount) and
+        // from its settings file (dro_ini_player_amount).
         global.playeramount = global.dro_players;
         // Connect from the next frame on: frame 0 runs without input on every machine (so they stay identical),
         // then the game is frozen from frame 1 until everybody is there, with the waiting screen drawn every
@@ -264,6 +267,8 @@ function dronline_local_bits()
             if (array_length(global.input_g) > a && gamepad_button_check(dev, global.input_g[a]))
                 b |= (1 << dronline_action_of(a));
         }
+        if (array_length(global.input_g) > 800 && gamepad_button_check(dev, global.input_g[800]))
+            b |= 128;   // teleport to player 1: the mod's Start button
         var ax = gamepad_axis_value(dev, gp_axislh);
         var ay = gamepad_axis_value(dev, gp_axislv);
         if (ay > 0.5) b |= 1;
@@ -365,6 +370,8 @@ function dronline_apply_bits()
 {
     if (!variable_global_exists("input_k"))
         return;
+    array_copy(global.dro_slots_prev, 0, global.dro_slots, 0, 4);
+    array_copy(global.dro_slots, 0, global.dro_bits, 0, 4);
     array_copy(global.dro_prev, 0, global.dro_held, 0, 256);
     for (var i = 0; i < 256; i++)
         global.dro_held[i] = 0;
@@ -728,15 +735,50 @@ function dronline_shutdown()
 }
 
 // ---- replacements for the built-in input functions ----
-// Keys that only affect this machine (hold Esc to quit, F4 fullscreen) read the real keyboard.
-function dronline_local_key(k)
+// Is the action behind a slot of the key table (global.input_k) held? Slots 0-9 are player 1's, 200-205 player 2's,
+// 300-305 player 3's, 800-803 the mod's keys, which anybody can press. Online the answer comes from the player's
+// action bits and not from the key, so players can have the same key (player 1 on WASD, which is also player 2's
+// default). 7-9 are player 1's second keys for confirm, cancel and menu; they arrive as 4-6.
+function dronline_slot(bits, s)
 {
-    return k == vk_escape || k == vk_f4;
+    if (s >= 800)
+        return s <= 803 && ((bits[1] | bits[2] | bits[3]) & (1 << (s - 793))) != 0;
+    var p = (s < 100) ? 1 : (s div 100);
+    var a = s mod 100;
+    if (p > 3 || a > ((p == 1) ? 6 : 5))
+        return false;
+    return (bits[p] & (1 << a)) != 0;
 }
 
+function dro_slot_check(s)
+{
+    if (!dronline_ready())
+        return keyboard_check(global.input_k[s]);
+    return dronline_slot(global.dro_slots, s);
+}
+
+function dro_slot_pressed(s)
+{
+    if (!dronline_ready())
+        return keyboard_check_pressed(global.input_k[s]);
+    return dronline_slot(global.dro_slots, s) && !dronline_slot(global.dro_slots_prev, s);
+}
+
+// The key held on this PC. The key settings cancel with it when it is the Windows key; online that would happen on
+// one machine only.
+function dro_keyboard_key()
+{
+    if (!dronline_ready())
+        return keyboard_key;
+    return 0;
+}
+
+// Two keys only affect this machine and read the real keyboard: holding Esc quits (the game asks with
+// keyboard_check) and F4 switches fullscreen (keyboard_check_pressed). Every other question about them gets the
+// shared answer: a newly pressed Esc also cancels in the key settings, and that would happen on one machine only.
 function dro_kb_check(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready() || k == vk_escape)
         return keyboard_check(k);
     if (k == vk_anykey)
     {
@@ -754,7 +796,7 @@ function dro_kb_check(k)
 
 function dro_kb_pressed(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready() || k == vk_f4)
         return keyboard_check_pressed(k);
     if (k == vk_anykey)
     {
@@ -772,7 +814,7 @@ function dro_kb_pressed(k)
 
 function dro_kb_released(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready())
         return keyboard_check_released(k);
     if (k < 0 || k >= 256)
         return false;
@@ -1021,6 +1063,15 @@ function dro_delta_time()
     if (!dronline_ready())
         return delta_time;
     return 1000000 / 30;
+}
+
+// The mod's start value for its player count in scr_gamestart (patcher, player_amount_hook): online the session's
+// count, so a PC without keyconfig_mod.ini does not keep the mod's 3.
+function dro_player_amount(_default)
+{
+    if (variable_global_exists("dro_net") && global.dro_net)
+        return global.dro_players;
+    return _default;
 }
 
 // Replaces the mod's ini_read_real("PLAYER_AMOUNT", ...) (patcher). Online, every machine uses the session's
@@ -1295,6 +1346,21 @@ function dro_audio_stop_all()
     audio_stop_all();
     if (dronline_ready())
         ds_map_clear(dro_aud_map());
+}
+
+// Replaces audio_destroy_stream (patcher). The game frees its music without stopping it first (a door that fades the
+// music out), and a freed sound does not play any more. A loop has no end of its own in the table, so without this it
+// counted as playing for good, and the next room, which starts its music only when none plays, stayed silent.
+function dro_audio_destroy_stream(st)
+{
+    if (dronline_ready())
+    {
+        var m = dro_aud_map();
+        var ks = dro_aud_keys(st);
+        for (var i = 0; i < array_length(ks); i++)
+            ds_map_delete(m, ks[i]);
+    }
+    return audio_destroy_stream(st);
 }
 
 // Replaces audio_sound_length (patcher). A sound instance that has ended is unknown to the audio device, and each
