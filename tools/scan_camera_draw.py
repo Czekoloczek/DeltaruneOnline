@@ -72,7 +72,7 @@ def main():
                               len(unsafe)))
     if partial:
         print("PARTIAL ANALYSIS (%s): inheritance not (fully) taken into account, so this is not the patcher's "
-              "decision. The patcher would keep the own camera off for the whole build." % partial)
+              "decision. Without the object parents the patcher stops the build." % partial)
     if "--objects" in sys.argv:
         for obj in sorted(unsafe):
             print("%-45s %d: %s" % (obj, len(unsafe[obj]), unsafe[obj][0]))

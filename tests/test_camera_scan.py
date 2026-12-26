@@ -1336,6 +1336,7 @@ class CameraRules(unittest.TestCase):
         self.assertRegex(out, r"fix\s+store\s+1\b")
         self.assertIn("PARTIAL ANALYSIS", out)
         self.assertIn("not the patcher's decision", out)
+        self.assertIn("the patcher stops the build", out)
         out = self.run_cli(files, "").stdout     # written whole: no object has a parent
         self.assertRegex(out, r"fix\s+store\s+1\b")
         self.assertNotIn("PARTIAL", out)
@@ -1639,6 +1640,9 @@ class CameraRules(unittest.TestCase):
                                    ("g = scr_safe;\nf = list[0];", False), ("g = k ? scr_safe : undefined;", False),
                                    ("g = scr_safe;\nif (k)\n    g = 0;", False), ("g = 1 + list[0];", False),
                                    ("g = k ? scr_safe : [1, 2];", False),
+                                   # a bracket that closes on a later line: the rest of the value is there
+                                   ("g = list[\n    0];", True), ("g = k ? scr_safe : list[\n    0];", True),
+                                   ("g = k ? [\n    1, 2] : scr_a;", True),
                                    # what any other call returns is not followed: mostly a number or an instance
                                    ("g = pick(list[0]);", False), ("g = k ? scr_safe : pick(size(1) + 2);", False)):
             _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Create_0": create, "gml_Object_obj_v_Draw_0": "g();"})

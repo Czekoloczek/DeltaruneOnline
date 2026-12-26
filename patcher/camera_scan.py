@@ -1812,13 +1812,13 @@ def flat(expr):
 def named_value(value):
     """(receiver, name) of the variable or script that a value (function_values()) names, the receiver as flat() gives
     it, None for a bare name. (None, "") where it can be any function: a parameter, an ELEMENT, a function made there, or
-    a call that goes on over the next lines, where other branches of a choice can follow. None for the rest: a constant,
-    a calculation, or what a call returns, in the game mostly a number or an instance."""
+    a bracket that closes on a later line (an index, a call, an array), where other branches of a choice can follow. None
+    for the rest: a constant, a calculation, or what a call returns, in the game mostly a number or an instance."""
     v = flat(value)
     m = re.fullmatch(r"(?:([A-Za-z_][\w.#%]*)\.)?([A-Za-z_]\w*)", v)
     if m and not PARAM.fullmatch(v):
         return m.groups()
-    return (None, "") if m or "(" in v or FUNC_OPEN.match(value) or ELEMENT.fullmatch(v) else None
+    return (None, "") if m or re.search(r"[(\[]", v) or FUNC_OPEN.match(value) or ELEMENT.fullmatch(v) else None
 
 
 def function_refs(texts, methods, scripts):
