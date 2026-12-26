@@ -3,7 +3,7 @@
 
 Usage: python3 tools/scan_camera_draw.py <folder with decompiled .gml files> [--all] [--objects] [--partial]
 Run the patcher with --keep to get the folder (work/code; it also holds _object_parents.tsv, which this reads for
-inheritance). The script only reads that folder and prints entry names, line numbers and lines, so its output stays
+inheritance, and _export_complete.txt, which says that every code entry is there). The script only reads that folder and prints entry names, line numbers and lines, so its output stays
 on your PC like the folder itself: don't paste it into issues.
 
 For every Draw-time event with a hit it prints the line, what kind of state it reaches and the decision, the same
@@ -16,9 +16,10 @@ dro_audio_is_playing(), in place of the game's):
 One line can have more than one decision (a value that gets fixed and a call on the same line that is unsafe): the
 summary counts the lines of each decision on their own.
 --all also shows the harmless lines; --objects prints one line per object that keeps the own camera off.
-Like the patcher, it needs a readable _object_parents.tsv (an empty one means that no object has a parent): without
-one the patcher stops the build, so this stops too. --partial analyses such a folder anyway, without (or with
-half) the inheritance; that output is not the patcher's decision.
+Like the patcher, it needs every code entry and a readable _object_parents.tsv (an empty one means that no object has
+a parent): when an entry can't be decompiled or the parents can't be written, the patcher stops the build, so this
+stops too. It also stops when the folder can't show that it is whole (an export by an older version, files added or
+removed). --partial analyses such a folder anyway, with what is there; that output is not the patcher's decision.
 The analysis itself is patcher/camera_scan.py (its docstring explains the rules).
 """
 import os
@@ -27,6 +28,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patcher"))
 import camera_scan as cs  # noqa: E402
 import dronline_patch  # noqa: E402
+
+
+def check_complete(folder, found):
+    """Raises unless export_code.csx wrote this folder whole: _export_complete.txt, which it writes only when no entry
+    failed, holds the number of entries, and that many .gml files must be there."""
+    path = os.path.join(folder, "_export_complete.txt")
+    with open(path, encoding="utf-8") as f:
+        count = int(f.read())
+    if count != found:
+        raise ValueError("_export_complete.txt says %d code entries, the folder has %d" % (count, found))
 
 
 def main():
@@ -39,12 +50,13 @@ def main():
     path = os.path.join(folder, "_object_parents.tsv")
     partial = None
     try:
-        parents = cs.read_parents(path, strict=True)     # what the patcher requires
+        check_complete(folder, len(texts))               # what the patcher requires: every entry ...
+        parents = cs.read_parents(path, strict=True)     # ... and the object parents
     except (OSError, UnicodeDecodeError, ValueError) as e:
         if "--partial" not in sys.argv:
-            sys.exit("%s: %s\nWithout the object parents the patcher stops the build. "
+            sys.exit("%s: %s\nWithout every code entry and the object parents the patcher stops the build. "
                      "Export the code again with patcher/utmt/export_code.csx (the patcher's --keep does), or add "
-                     "--partial for an analysis without them." % (type(e).__name__, e))
+                     "--partial for an analysis of what is there." % (type(e).__name__, e))
         partial = "%s: %s" % (type(e).__name__, e)
         parents = cs.read_parents(path)
     report, _, _ = cs.analyze(texts, parents)
@@ -71,8 +83,8 @@ def main():
           "own camera off" % (len(report), len(counts["fix"]), len(counts["unsafe"]), len(counts["harmless"]),
                               len(unsafe)))
     if partial:
-        print("PARTIAL ANALYSIS (%s): inheritance not (fully) taken into account, so this is not the patcher's "
-              "decision. Without the object parents the patcher stops the build." % partial)
+        print("PARTIAL ANALYSIS (%s): code or inheritance may be missing, so this is not the patcher's decision. "
+              "Without every code entry and the object parents the patcher stops the build." % partial)
     if "--objects" in sys.argv:
         for obj in sorted(unsafe):
             print("%-45s %d: %s" % (obj, len(unsafe[obj]), unsafe[obj][0]))

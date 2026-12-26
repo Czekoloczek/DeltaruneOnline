@@ -124,17 +124,27 @@ CAM_WRITE = re.compile(
 )
 VIEW_CAMERA = re.compile(r"\bview_camera\s*\[")
 ASSIGNED = re.compile(r"\s*=(?!=)")
+# Not the drawing state (draw_set_*, gpu_set_*, surfaces), and not layer_x()/layer_y(): the game's parallax puts its
+# layers where the view is with them, and no logic of Chapter 5 reads the position of a layer that drawing code moves.
 BUILTIN_EFFECTS = [
     ("create", r"instance_create\w*|instance_copy|instance_change"),
     ("destroy", r"instance_destroy"),
-    ("random", r"random|irandom|random_range|irandom_range|choose|randomize|random_set_seed|dro_random\w*"
+    ("random", r"random|irandom|random_range|irandom_range|choose|randomi[sz]e|random_set_seed|dro_random\w*"
                r"|dro_irandom\w*|dro_choose|dro_randomize|array_shuffle\w*|ds_list_shuffle"),
-    ("call", r"instance_activate\w*|instance_deactivate\w*|event_user|event_perform\w*|room_goto\w*|room_restart"
-             r"|game_change|dro_game_change|game_end|game_restart|dro_game_restart|ds_(?:list|map|grid|queue|stack|priority)_(?:add"
-             r"|set|replace|delete|clear|insert|destroy|create)\w*|array_(?:push|pop|insert|delete|resize|copy|sort)\w*"
-             r"|audio_play_sound\w*|snd_play\w*|mus_play\w*|snd_stop\w*|audio_stop\w*|dro_aud\w*|path_start|path_end"
-             r"|motion_set|motion_add|move_towards_point|move_contact\w*|move_outside\w*|move_snap|alarm_set"
-             r"|variable_instance_set|variable_global_set|struct_set|layer_\w+_(?:x|y|create|destroy)"),
+    ("call", r"instance_activate\w*|instance_deactivate\w*|event_user|event_perform\w*"
+             r"|room_(?:goto|restart|set|instance|add|assign|duplicate)\w*"
+             r"|(?:dro_)?game_(?:change|end|restart|save|load|set_speed)\w*"
+             r"|ds_(?:list|map|grid|queue|stack|priority)_(?:add|set|replace|delete|clear|insert|destroy|create|sort|copy"
+             r"|read|push|pop|enqueue|dequeue|shuffle|change|multiply|mark)\w*"
+             r"|array_(?:push|pop|insert|delete|resize|copy|sort|set|\w+_ext\b)\w*"
+             r"|audio_play_sound\w*|snd_play\w*|mus_play\w*|snd_stop\w*|audio_stop\w*|dro_aud\w*"
+             r"|path_(?:start|end|add|append|assign|change|clear|delete|duplicate|flip|insert|mirror|reverse|rescale"
+             r"|rotate|set|shift)\w*|motion_set|motion_add|move_\w+|position_(?:change|destroy)|alarm_set"
+             r"|variable_(?:instance|global)_set|(?:variable_)?struct_(?:set|remove)\w*|static_set"
+             r"|layer_\w+_(?:x|y|create|destroy)|tilemap_set\w*|mp_(?:grid_(?:add|clear|create|destroy)|linear|potential)\w*"
+             r"|(?:object|sprite)_set_\w+|sprite_(?:replace|assign|merge|delete)|camera_set_\w+|call_later|time_source_\w+"
+             r"|buffer_(?:write|poke|fill|copy|seek|read|create|delete|resize|load|set)\w*|physics_\w+"
+             r"|ini_(?:write|key_delete|section_delete)\w*|file_text_write\w*|(?:dro_)?file_(?:delete|copy|rename)"),
 ]
 BUILTIN_RX = [(k, re.compile(r"\b(?:%s)\s*\(" % rx)) for k, rx in BUILTIN_EFFECTS]
 ANY_EFFECT = re.compile(r"\b(?:%s)\s*\(" % "|".join(rx for _, rx in BUILTIN_EFFECTS))

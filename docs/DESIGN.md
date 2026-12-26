@@ -478,9 +478,10 @@ the host and one on the client; not yet between two PCs or across a chapter chan
   connection, reads the JSON lines and parses them; the input queue, the limits and the replies live in the DLL
   too. The thread never touches the game. Keeping all of that out of the GML means it can be tested without the
   game, and the GML that cannot be tested here stays small.
-- **The game side is three calls per frame.** `dronline_step` starts with `drnet_agent_frame()`: the DLL runs the commands
-  that came in. When a reply needs the game state (a `state` command, or an input that is done), it returns 1 and
-  the GML hands the state over with `drnet_agent_state(json)`. `dronline_script_frame` adds
+- **The game side is three calls per frame.** `dronline_step` calls `drnet_agent_frame()` first, right after it has put
+  back what drawing may have moved (the shared camera, the SOULs), so the agent never gets a player's own view: the
+  DLL runs the commands that came in. When a reply needs the game state (a `state` command, or an input that is
+  done), it returns 1 and the GML hands the state over with `drnet_agent_state(json)`. `dronline_script_frame` adds
   `drnet_agent_bits()`, the agent's buttons for this input frame, to the local player's own, before
   `script_record` writes the frame. From there they travel like key presses: through `drnet_exchange` when online,
   so the lockstep and the desync detection are unchanged.
@@ -627,9 +628,10 @@ even its own player. There are three answers, and each can be turned on or off:
 
 - **Arrows** (`arrows=1`, the default; drawing only): in the overworld an arrow at the edge of the screen points to
   every player whose character is out of the view that is drawn, your own included: that one is labelled YOU, the
-  others P1 to P3. Player 1 is Kris (`obj_mainchara`); players 2 and 3 steer the party member
-  (`obj_caterpillarchara`) whose `controls` is 1 or 2. Drawn in obj_time's Draw GUI in the game's font with an
-  outline; they only read instances and put the draw settings back. Tried with two copies on one PC: player 2
+  others P1 to P3. Where two of them are off the screen in the same direction, your own label keeps its place behind
+  the arrow and the others line up behind it. Player 1 is Kris (`obj_mainchara`); players 2 and 3 steer the party
+  member (`obj_caterpillarchara`) whose `controls` is 1 or 2. Drawn in obj_time's Draw GUI in the game's font with
+  an outline; they only read instances and put the draw settings back. Tried with two copies on one PC: player 2
   walked off the screen, the host showed P2 and the client YOU, without a desync.
 - **Leash** (`leash=1`, off by default; game logic): a step that takes player 2's or 3's character further past an
   edge of the shared view is taken back, on that axis only (steps back in are free), and a character that the view
@@ -679,11 +681,13 @@ even its own player. There are three answers, and each can be turned on or off:
   Post-Draw events, and the user events and scripts they run read the own view, and some of them store what they
   compute into the game state. `patcher/camera_scan.py` finds those at build time (its docstring has the rules;
   `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes:
-  it rewrites the code as the patcher does before the analysis. Like the patcher it needs the object parents, and
-  `--partial` runs without them, which is then not the patcher's decision) and the patcher acts on each. obj_time's
-  own drawing code counts too, except its Post-Draw, where the restore comes first. The analysis also reads everything that drawing code runs right away, inside it: the user
-  events it runs (also through `with (obj_x)` blocks; `event_user(n)` with a number that is not written out can run
-  any of them, so they all count), the events it runs through `event_perform()` (every one of the type where the
+  it rewrites the code as the patcher does before the analysis. Like the patcher it needs every code entry and the
+  object parents: `export_code.csx` writes `_export_complete.txt`, with the number of entries, only when nothing
+  failed. `--partial` runs without that, which is then not the patcher's decision) and the patcher acts on each.
+  obj_time's own drawing code counts too, except its Post-Draw, where the restore comes first. The analysis also
+  reads everything that drawing code runs right away, inside it: the user events it runs (also through
+  `with (obj_x)` blocks; `event_user(n)` with a number that is not written out can run any of them, so they all count),
+  the events it runs through `event_perform()` (every one of the type where the
   number is not written out; a drawing event run that way, other than obj_time's Pre-Draw and Post-Draw (below), is
   that instance's own drawing code, which is read anyway, and the instance exists while it runs), the Destroy and
   Clean Up events of instances it destroys (`instance_change(obj, true)` runs them too, before the instance becomes

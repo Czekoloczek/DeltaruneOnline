@@ -67,6 +67,32 @@ class CameraRules(unittest.TestCase):
         self.assertIn("obj_round", unsafe)
         self.assertIn("obj_loc", unsafe)
 
+    def test_a_built_in_that_changes_state_counts_under_each_of_its_names(self):
+        for call in ("variable_struct_set(s, \"x\", %s)", "struct_set(s, \"x\", %s)", "struct_set_from_hash(s, h, %s)",
+                     "variable_struct_remove(s, %s)", "struct_remove(s, %s)", "variable_instance_set(id, \"a\", %s)",
+                     "static_set(s, %s)", "array_set(a, 0, %s)", "array_map_ext(a, f, %s)", "array_push(a, %s)",
+                     "ds_list_sort(l, %s)", "ds_list_copy(l, %s)", "ds_stack_push(l, %s)", "ds_queue_enqueue(l, %s)",
+                     "ds_grid_multiply(g, 0, 0, %s)", "ds_priority_change_priority(q, 1, %s)", "path_add_point(p, %s, 0, 1)",
+                     "path_set_closed(p, %s)", "tilemap_set(t, 1, %s, 0)", "tilemap_set_at_pixel(t, 1, %s, 0)",
+                     "mp_grid_add_cell(g, %s, 0)", "move_bounce_all(%s)", "move_towards_point(%s, 0, 1)",
+                     "position_destroy(%s, 0)", "object_set_persistent(o, %s)", "sprite_set_offset(q, %s, 0)",
+                     "sprite_delete(%s)", "camera_set_view_size(c, %s, 480)", "call_later(%s, 1, f)", "game_set_speed(%s, 0)",
+                     "room_set_persistent(r, %s)", "buffer_write(b, 1, %s)", "ini_write_real(\"a\", \"b\", %s)",
+                     "file_text_write_real(f, %s)", "dro_file_delete(%s)", "random_set_seed(%s)"):
+            for value, condition, listed in (("camerax()", "", True), ("5", "", False),
+                                             ("5", "if (camerax() > 40)\n    ", True)):
+                line = condition + call % value + ";"
+                _, _, unsafe = self.rules({"gml_Object_obj_v_Draw_0": line})
+                self.assertEqual("obj_v" in unsafe, listed, line)
+
+    def test_a_built_in_that_only_reads_or_draws_does_not_count(self):
+        for call in ("variable_struct_get(s, camerax())", "struct_exists(s, camerax())", "array_get(a, camerax())",
+                     "ds_list_find_value(l, camerax())", "tilemap_get(t, camerax(), 0)", "path_get_x(p, camerax())",
+                     "sprite_get_width(camerax())", "draw_set_alpha(camerax())", "draw_text(camerax(), 0, \"x\")",
+                     "layer_x(l, camerax())"):
+            _, _, unsafe = self.rules({"gml_Object_obj_v_Draw_0": call + ";"})
+            self.assertNotIn("obj_v", unsafe, call)
+
     def test_culling_that_changes_state_keeps_it_off(self):
         _, _, unsafe = self.rules({"gml_Object_obj_cull_Draw_0":
                                    "if (x < (camerax() - 40))\n{\n    exit;\n}\nsiner += 1;\nif (random(10) < 1)\n{\n    instance_create(x, y, obj_spark);\n}"})
@@ -1282,8 +1308,9 @@ class CameraRules(unittest.TestCase):
 
     CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "scan_camera_draw.py")
 
-    def run_cli(self, files, parents="obj_v\tobj_base\n", *flags, check=True):
-        """tools/scan_camera_draw.py on a folder with these .gml files (and _object_parents.tsv unless None)."""
+    def run_cli(self, files, parents="obj_v\tobj_base\n", *flags, check=True, complete=""):
+        """tools/scan_camera_draw.py on a folder with these .gml files (and _object_parents.tsv unless None).
+        complete: what _export_complete.txt holds (default: the number of files; None: no such file)."""
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in files.items():
                 with open(os.path.join(tmp, name + ".gml"), "w", encoding="utf-8") as f:
@@ -1291,6 +1318,9 @@ class CameraRules(unittest.TestCase):
             if parents is not None:
                 with open(os.path.join(tmp, "_object_parents.tsv"), "w", encoding="utf-8") as f:
                     f.write(parents)
+            if complete is not None:
+                with open(os.path.join(tmp, "_export_complete.txt"), "w", encoding="utf-8") as f:
+                    f.write(complete or "%d\n" % len(files))
             return subprocess.run([sys.executable, self.CLI, tmp] + list(flags), capture_output=True, text=True,
                                   check=check)
 
@@ -1340,6 +1370,29 @@ class CameraRules(unittest.TestCase):
         out = self.run_cli(files, "").stdout     # written whole: no object has a parent
         self.assertRegex(out, r"fix\s+store\s+1\b")
         self.assertNotIn("PARTIAL", out)
+
+    def test_the_cli_needs_every_code_entry_like_the_patcher(self):
+        # the patcher stops when an entry can't be decompiled; the folder it leaves has the object parents all the same
+        files = {"gml_Object_obj_v_Draw_0": "global.spot = camerax();"}
+        for complete, says in ((None, "_export_complete.txt"), ("2\n", "2 code entries, the folder has 1"),
+                               ("0\n", "0 code entries, the folder has 1"), ("half", "half")):
+            r = self.run_cli(files, check=False, complete=complete)
+            self.assertNotEqual(r.returncode, 0, repr(complete))
+            self.assertNotRegex(r.stdout, r"fix\s+store")
+            self.assertIn(says, r.stderr)
+            out = self.run_cli(files, "obj_v\tobj_base\n", "--partial", complete=complete).stdout
+            self.assertRegex(out, r"fix\s+store\s+1\b")
+            self.assertIn("PARTIAL ANALYSIS", out)
+            self.assertIn(says, out)
+
+    def test_the_export_says_that_it_is_complete_only_when_nothing_failed(self):
+        with open(os.path.join(os.path.dirname(dp.__file__), "utmt", "export_code.csx"), encoding="utf-8") as f:
+            export = f.read()
+        self.assertLess(export.index("File.Delete(completePath)"), export.index("Parallel.ForEach"),
+                        "one from an earlier export must not vouch for this one")
+        self.assertRegex(export, r"if \(failed == 0 && !parentsFailed\)\n\{[^}]*File\.WriteAllText\(completePath, todo\.Count")
+        self.assertRegex(export, r"parentsFailed = true;\n\s*Console\.WriteLine\(\"PARENTS_FAIL")
+        self.assertGreater(export.index("File.WriteAllText(completePath"), export.index("PARENTS_FAIL \""))
 
     def test_the_cli_counts_an_unsafe_hit_on_a_fixed_line(self):
         out = self.run_cli({"gml_Object_obj_v_Draw_0": "global.spot = (camerax() > 100) ? random(10) : 0;"}).stdout
@@ -1814,6 +1867,27 @@ class CameraHooks(unittest.TestCase):
                          r"global\.menuno\s*>\s*0\)\s*\n\s*return false;")
         begin = self.module_function("dronline_cam_begin")
         self.assertLess(begin.index("!dronline_walking()"), begin.index("camera_set_view_pos"))
+
+    def test_the_agent_is_told_the_shared_state(self):
+        # after a frame whose Post-Draw did not run, Begin Step puts the shared camera and SOUL back; the state that
+        # the agent asked for is built after that, not from the own view
+        step = self.module_function("dronline_step")
+        poll = step.index("dronline_agent_poll();")
+        for first in ("dronline_cam_end();", "global.dro_cam_moved = false;", "dronline_heart_unswap();"):
+            self.assertLess(step.index(first), poll, first)
+        for later in ("global.dro_restarting = false;", "dronline_local_bits()", "drnet_exchange("):
+            self.assertLess(poll, step.index(later), later)
+
+    def test_the_labels_of_arrows_in_one_place_do_not_cover_each_other(self):
+        # two characters off the screen in the same direction: your own label keeps its place, the others make room
+        arrows = self.module_function("dronline_draw_arrows")
+        self.assertIn("var p = ((global.dro_player - 1 + i) mod 3) + 1;\n        if (p > np)\n            continue;", arrows)
+        labels = arrows.index("for (var tries = 0;")
+        self.assertLess(arrows.rindex("draw_triangle("), labels, "no arrow is drawn over a label")
+        self.assertLess(labels, arrows.index("draw_text_transformed("))
+        self.assertRegex(arrows[labels:], r"for \(var j = 0; j < i; j\+\+\)\s*\{\s*if \(abs\(lx\[i\] - lx\[j\]\) < [^\n]*"
+                                          r"abs\(ly\[i\] - ly\[j\]\) < [^\n]*\n\s*hit = true;")
+        self.assertRegex(arrows[labels:], r"if \(!hit\)\s*break;\s*lx\[i\] -= lengthdir_x\([^\n]*\n\s*ly\[i\] -= lengthdir_y\(")
 
     def test_the_leash_stops_while_a_menu_is_open(self):
         # docs/DESIGN.md: the leash changes positions only while the players walk freely, not while a menu is open

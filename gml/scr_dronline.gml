@@ -471,11 +471,13 @@ function dronline_step()
 {
     if (!dronline_ready())
         return false;
-    dronline_agent_poll();
-    global.dro_restarting = false;
+    // what drawing moved goes back first (after a frame whose Post-Draw or heart code did not run to its end), so
+    // that the agent is told the shared state too
     dronline_cam_end();
     global.dro_cam_moved = false;
     dronline_heart_unswap();
+    dronline_agent_poll();
+    global.dro_restarting = false;
     for (var p = 0; p < 4; p++)
         global.dro_bits[p] = 0;
     var mine = dronline_local_bits();
@@ -899,8 +901,14 @@ function dronline_draw_arrows()
     draw_set_valign(fa_middle);
     // the players in the game now: F1 to F3 can change their number after the session started
     var np = (variable_global_exists("playeramount") && is_numeric(global.playeramount)) ? clamp(global.playeramount, 1, 3) : global.dro_players;
-    for (var p = 1; p <= np; p++)
+    // your own first, then the others: its label gets its place before theirs (below)
+    var n = 0;
+    var ltext = [], lang = [], lx = [], ly = [], lw = [], lh = [];
+    for (var i = 0; i < 3; i++)
     {
+        var p = ((global.dro_player - 1 + i) mod 3) + 1;
+        if (p > np)
+            continue;
         var c = dronline_chara(p);
         if (!dronline_shown(c))
             continue;
@@ -928,18 +936,39 @@ function dronline_draw_arrows()
         draw_triangle(ax + lengthdir_x(o * 1.6, ang), ay + lengthdir_y(o * 1.6, ang), obx + lengthdir_x(half + o * 1.6, ang + 90), oby + lengthdir_y(half + o * 1.6, ang + 90), obx + lengthdir_x(half + o * 1.6, ang - 90), oby + lengthdir_y(half + o * 1.6, ang - 90), false);
         draw_set_color(c_white);
         draw_triangle(ax, ay, bx + lengthdir_x(half, ang + 90), by + lengthdir_y(half, ang + 90), bx + lengthdir_x(half, ang - 90), by + lengthdir_y(half, ang - 90), false);
-        // the label behind the arrow, in the game's font with a black outline
-        var label = (p == global.dro_player) ? "YOU" : ("P" + string(p));
-        var lw = string_width(label) * s;
-        var lh = string_height(label) * s;
-        var back = o + 4 * s + (abs(lengthdir_x(1, ang)) * lw + abs(lengthdir_y(1, ang)) * lh) / 2;
-        var tx = bx - lengthdir_x(back, ang);
-        var ty = by - lengthdir_y(back, ang);
+        // the label goes behind the arrow
+        ltext[n] = (p == global.dro_player) ? "YOU" : ("P" + string(p));
+        lang[n] = ang;
+        lw[n] = string_width(ltext[n]) * s;
+        lh[n] = string_height(ltext[n]) * s;
+        var back = o + 4 * s + (abs(lengthdir_x(1, ang)) * lw[n] + abs(lengthdir_y(1, ang)) * lh[n]) / 2;
+        lx[n] = bx - lengthdir_x(back, ang);
+        ly[n] = by - lengthdir_y(back, ang);
+        n++;
+    }
+    // the labels, over all the arrows, in the game's font with a black outline. Characters that are off the screen in
+    // the same direction (Kris and a follower, seen from the own camera) have their arrows in the same place: a label
+    // that would cover an earlier one goes further back, towards the middle of the screen, until it doesn't.
+    for (var i = 0; i < n; i++)
+    {
+        for (var tries = 0; tries < 100; tries++)
+        {
+            var hit = false;
+            for (var j = 0; j < i; j++)
+            {
+                if (abs(lx[i] - lx[j]) < (lw[i] + lw[j]) / 2 + 4 * s && abs(ly[i] - ly[j]) < (lh[i] + lh[j]) / 2)
+                    hit = true;
+            }
+            if (!hit)
+                break;
+            lx[i] -= lengthdir_x(4 * s, lang[i]);
+            ly[i] -= lengthdir_y(4 * s, lang[i]);
+        }
         draw_set_color(c_black);
         for (var k = 0; k < 8; k++)
-            draw_text_transformed(tx + lengthdir_x(2 * s, k * 45), ty + lengthdir_y(2 * s, k * 45), label, s, s, 0);
+            draw_text_transformed(lx[i] + lengthdir_x(2 * s, k * 45), ly[i] + lengthdir_y(2 * s, k * 45), ltext[i], s, s, 0);
         draw_set_color(c_white);
-        draw_text_transformed(tx, ty, label, s, s, 0);
+        draw_text_transformed(lx[i], ly[i], ltext[i], s, s, 0);
     }
     draw_set_font(old_font);
     draw_set_color(old_col);
@@ -2842,9 +2871,9 @@ function dro_immortal_heal()
 // ---- Agent API: a program on this PC reads the game state and plays (docs/agent-api.md) ----
 // agent=<port> makes drnet.dll listen on 127.0.0.1:<port>. The DLL does the talking: it reads the agent's commands,
 // keeps the input the agent queued and writes the replies (drnet.c, "Agent API"). The game side is two calls:
-//   dronline_agent_poll   first thing in dronline_step: the DLL runs the commands that came in. When a reply needs
-//                         the game state (a "state" command, or an input that is done), the state is built here,
-//                         before this frame changes anything. While the port could not be opened yet (it can be
+//   dronline_agent_poll   at the start of dronline_step, once the shared camera and SOULs are back in place: the
+//                         DLL runs the commands that came in. When a reply needs the game state (a "state" command,
+//                         or an input that is done), the state is built here, before this frame changes anything. While the port could not be opened yet (it can be
 //                         busy for a moment after a chapter change), this tries again every second.
 //   dronline_agent_bits   in dronline_script_frame: the agent's buttons for this input frame, added to the local
 //                         player's own, so they travel like key presses (through drnet_exchange when online).

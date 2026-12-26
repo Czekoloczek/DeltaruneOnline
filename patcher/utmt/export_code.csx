@@ -1,5 +1,6 @@
 // Decompiles every top-level code entry to UTMT_OUT/<name>.gml (used by dronline_patch.py), and writes
-// UTMT_OUT/_object_parents.tsv (object<TAB>parent).
+// UTMT_OUT/_object_parents.tsv (object<TAB>parent) and, only when nothing failed, UTMT_OUT/_export_complete.txt with
+// the number of entries: tools/scan_camera_draw.py reads a folder later, when this output is gone.
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -9,6 +10,9 @@ EnsureDataLoaded();
 string outDir = Environment.GetEnvironmentVariable("UTMT_OUT");
 if (string.IsNullOrEmpty(outDir)) { ScriptError("UTMT_OUT not set"); return; }
 Directory.CreateDirectory(outDir);
+string completePath = Path.Combine(outDir, "_export_complete.txt");
+if (File.Exists(completePath)) File.Delete(completePath);
+bool parentsFailed = false;
 GlobalDecompileContext ctx = new(Data);
 var settings = Data.ToolInfo.DecompilerSettings;
 List<UndertaleCode> todo = Data.Code.Where(c => c != null && c.ParentEntry is null).ToList();
@@ -49,6 +53,13 @@ try
 catch (Exception e)
 {
     try { if (File.Exists(parentsTmp)) File.Delete(parentsTmp); } catch (Exception) { }
+    parentsFailed = true;
     Console.WriteLine("PARENTS_FAIL " + e.Message.Split('\n')[0]);
+}
+if (failed == 0 && !parentsFailed)
+{
+    // the patcher goes by EXPORT_OK, so a build does not need this file
+    try { File.WriteAllText(completePath, todo.Count + "\n"); }
+    catch (Exception e) { Console.WriteLine("COMPLETE_FAIL " + e.Message.Split('\n')[0]); }
 }
 Console.WriteLine("EXPORT_OK " + todo.Count + " entries, failed " + failed);
