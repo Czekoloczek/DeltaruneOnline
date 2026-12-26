@@ -373,6 +373,7 @@ class Test:
             data, _ = host.recv()
             if data and parse(data)[0] == INPUT:
                 seen = parse(data)[2] + parse(data)[3] - 1
+        check(seen >= 24, "the client did not play up to frame 24", seen)
         time.sleep(0.2)
         return host, client, to
 
