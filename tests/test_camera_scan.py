@@ -1380,6 +1380,8 @@ class CameraRules(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, repr(complete))
             self.assertNotRegex(r.stdout, r"fix\s+store")
             self.assertIn(says, r.stderr)
+            self.assertIn("into an empty folder", r.stderr, "an export leaves the files of an earlier one there")
+            self.assertEqual("earlier export are still there?" in r.stderr, complete == "0\n", "more files than entries")
             out = self.run_cli(files, "obj_v\tobj_base\n", "--partial", complete=complete).stdout
             self.assertRegex(out, r"fix\s+store\s+1\b")
             self.assertIn("PARTIAL ANALYSIS", out)

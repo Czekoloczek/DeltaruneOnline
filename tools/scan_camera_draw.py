@@ -37,7 +37,8 @@ def check_complete(folder, found):
     with open(path, encoding="utf-8") as f:
         count = int(f.read())
     if count != found:
-        raise ValueError("_export_complete.txt says %d code entries, the folder has %d" % (count, found))
+        raise ValueError("_export_complete.txt says %d code entries, the folder has %d%s"
+                         % (count, found, " (.gml files of an earlier export are still there?)" if found > count else ""))
 
 
 def main():
@@ -55,8 +56,9 @@ def main():
     except (OSError, UnicodeDecodeError, ValueError) as e:
         if "--partial" not in sys.argv:
             sys.exit("%s: %s\nWithout every code entry and the object parents the patcher stops the build. "
-                     "Export the code again with patcher/utmt/export_code.csx (the patcher's --keep does), or add "
-                     "--partial for an analysis of what is there." % (type(e).__name__, e))
+                     "Export the code again with patcher/utmt/export_code.csx into an empty folder, since it leaves "
+                     "the files of an earlier export there (the patcher empties its work/code itself; --keep keeps "
+                     "it), or add --partial for an analysis of what is there." % (type(e).__name__, e))
         partial = "%s: %s" % (type(e).__name__, e)
         parents = cs.read_parents(path)
     report, _, _ = cs.analyze(texts, parents)
