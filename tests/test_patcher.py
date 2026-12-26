@@ -140,6 +140,15 @@ class RewriteRules(unittest.TestCase):
         src = "function scr_get_video_ini_value()\n{\n    return 1;\n}\nscr_set_video_ini_value(0);"
         self.check(src, src, 0)
 
+    def test_save_files(self):
+        self.check('if (file_exists("a")) { ini_open("a"); file_copy("a", "b"); file_delete("a"); }',
+                   'if (dro_file_exists("a")) { dro_ini_open("a"); dro_file_copy("a", "b"); dro_file_delete("a"); }', 4)
+        self.check('f = file_text_open_read(n); g = file_text_open_write(n);',
+                   'f = dro_file_text_open_read(n); g = dro_file_text_open_write(n);', 2)
+        src = ('ossafe_ini_open("a"); my_file_exists("a"); ini_open_from_string(d); o.file_copy(1, 2); '
+               's = "ini_open(x)"; // file_delete(x)')
+        self.check(src, src, 0)
+
     def test_player_amount_only(self):
         self.check('readval = ini_read_real("PLAYER_AMOUNT", "1", -1);',
                    'readval = dro_ini_player_amount("PLAYER_AMOUNT", "1", -1);', 1)
@@ -203,6 +212,50 @@ def heart_texts(**over):
     t = {dp.HEART_COLL: COLL, dp.HEART_STEP: STEP, dp.HEART_END: END, dp.HEART_DRAW: DRAW}
     t.update(over)
     return {k: v for k, v in t.items() if v is not None}
+
+
+class SessionFiles(unittest.TestCase):
+    """No code may reach a save file without the module, or a client would write to its own saves."""
+
+    def rewritten(self, **entries):
+        return {name: dp.rewrite(code)[0] for name, code in entries.items()}
+
+    def stops(self, naming, **entries):
+        with self.assertRaises(SystemExit) as e:
+            dp.file_check(self.rewritten(**entries))
+        self.assertIn(naming, str(e.exception))
+
+    def test_rewritten_calls_pass(self):
+        note = dp.file_check(self.rewritten(a='if (file_exists(n)) ini_open(n);', b="x = 1;",
+                                            c='s = "file_rename"; // ini_open'))
+        self.assertEqual(note, "2 file calls in 1 entries")
+
+    def test_a_function_handed_over_without_a_call_stops(self):
+        self.stops("a: file_delete", a="scr_script_delayed(file_delete, 90);")
+
+    def test_another_way_to_a_file_stops(self):
+        for code in ('file_rename("a", "b");', 'f = file_text_open_append("a");', 'buffer_save(b, "a");',
+                     'b = buffer_load("a");', 'game_save("a");', 'ds_map_secure_save(m, "a");', 'f = file_bin_open("a", 1);'):
+            with self.subTest(code):
+                self.stops("new_entry: ", new_entry=code)
+
+    def test_known_entries_pass(self):
+        for name in dp.OTHER_FILE_OK:
+            dp.file_check(self.rewritten(**{name: 'buffer_load(f);'}))
+        self.stops("ini_open", gml_GlobalScript_scr_84_load_map_json="x = ini_open;")
+
+    def test_pictures_pass(self):
+        dp.file_check(self.rewritten(a='screen_save("a.png"); surface_save(s, f); sprite_save_strip(s, f);'))
+
+    def test_chapter_number(self):
+        def number(code):
+            gen, n = dp.chapter_gml({dp.CHAPTER_ENTRY: code})
+            self.assertIn("return " + n + ";", gen)
+            return n
+        self.assertEqual(number("function f()\n{\n    global.chapter = 5;\n}"), "5")
+        self.assertEqual(number("x = 1;"), "0")
+        self.assertEqual(number("global.chapter = 4; global.chapter = 5;"), "0")
+        self.assertEqual(dp.chapter_gml({})[1], "0")
 
 
 class ExportCheck(unittest.TestCase):

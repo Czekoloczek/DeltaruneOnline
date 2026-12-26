@@ -17,6 +17,7 @@
   online too. The game may use the value: Chapter 5's canopy shadows seed the generator with what randomize()
   returns, and an online path that returned nothing crashed both machines in the same frame.
 """
+import inspect
 import os
 import re
 import sys
@@ -87,6 +88,8 @@ class PatcherTargetsExist(unittest.TestCase):
             self.assertIn(name, GML_FUNCS, "patcher inserts a call to a function missing from gml/scr_dronline.gml")
         self.assertIn("function dro_immortal_hooked", dp.IMMORTAL_OFF)
         self.assertNotIn("dro_immortal_hooked", GML_FUNCS, "the patcher appends it; a second one would clash")
+        self.assertIn("function dro_chapter", dp.chapter_gml({})[0])
+        self.assertNotIn("dro_chapter", GML_FUNCS, "the patcher appends it; a second one would clash")
 
 
 # What the replaced engine functions return (checked against YoYoGames/GameMaker-Manual). A new rewrite rule must
@@ -103,11 +106,13 @@ RETURNS_VALUE = {
     "audio_sound_length", "audio_destroy_stream", "video_get_status", "video_get_position", "video_get_duration",
     "ds_map_find_value",            # only ds_map_find_value(async_load, "type")
     "scr_get_video_ini_value",      # the game's own script
+    "file_exists", "file_delete", "file_text_open_read", "file_text_open_write",
 }
 RETURNS_NOTHING = {
     "keyboard_clear", "io_clear", "game_change", "game_restart", "audio_sound_set_track_position",
     "audio_sound_pitch", "audio_pause_sound", "audio_resume_sound", "audio_stop_sound", "audio_stop_all",
     "audio_pause_all", "audio_resume_all", "video_open", "video_close", "video_pause", "video_resume",
+    "ini_open", "file_copy",
 }
 
 
@@ -187,6 +192,65 @@ class ReturnValues(unittest.TestCase):
         session = step.find("drnet_session()", wait)
         self.assertGreater(session, wait, "dronline_step must read drnet_session() after dronline_wait() is done")
         self.assertIn("global.dro_immortal =", step[session:], "the host's flags must set global.dro_immortal")
+
+    def test_session_files(self):
+        """Every stand-in for a file function goes through dro_save_name, a client's folder is set before the network
+        starts, and the files are compared before the frozen game goes on."""
+        for fn in dp.FILE_FUNCS:
+            body = gml_body("dro_" + fn)
+            self.assertIsNotNone(body, fn)
+            args = 2 if fn == "file_copy" else 1
+            self.assertEqual(len(re.findall(rf"\b{fn}\((?:dro_save_name\(\w+\)(?:, )?)+\)", body)), 1, fn)
+            self.assertEqual(body.count("dro_save_name("), args, fn)
+        self.assertEqual(re.findall(r"function (\w+)", "".join(
+            f for f in re.split(r"(?=^function )", GML, flags=re.M) if re.search(r"dro_save_dir = (?!\"\")", f))),
+            ["dronline_files_begin"], "only this function may switch to the session's files")
+        init = gml_body("dronline_init")
+        self.assertLess(init.index("dronline_files_begin("), init.index("drnet_start("))
+        wait = gml_body("dronline_wait")
+        self.assertLess(wait.index("dronline_files_agree("), wait.index("instance_activate_all("))
+        self.assertIn("return global.dro_save_dir + _name;", gml_body("dro_save_name"))
+        self.assertRegex(wait, r"differ = dronline_files_agree\(\);\s*if \(differ != \"\"\)", "its answer must count")
+        # each setting is one flag, one key in the mod's file and one global: the mod's own pairs
+        keys = re.findall(r'"([A-Z0-9_]+)"', gml_body("dronline_files_settings"))
+        agree = gml_body("dronline_files_agree")
+        names = re.findall(r'"(\w+)"', re.search(r"var vars = \[([^\]]*)\]", agree).group(1))
+        self.assertEqual(list(zip(keys, names)), [
+            ("OLD_RHYTHM", "oldrhythmgame"), ("EASIER_BOSS", "easierBoss"), ("SHARE_INV", "shareInv"),
+            ("PREF_RALSEI", "prefRalsei"), ("P2_FEATHER_INVERT", "p2FeatherInvert"),
+            ("P3_FEATHER_INVERT", "p3FeatherInvert")])
+        # what is compared: the seed twice (4 bits for the message, and in the hash of the saves), dr.ini in any order
+        for part in ("(host >> 15) & 15) != ((mine >> 15) & 15", "(host >> 19) != (mine >> 19)",
+                     "((host >> 14) & 1) != ((mine >> 14) & 1)"):
+            self.assertIn(part, agree)
+        # what the client takes over is read back from the file, because the game reads it again with every loaded save
+        self.assertLess(agree.index("ini_write_real("), agree.index("dronline_files_settings_bits() != ((host >> 8) & 63)"))
+        self.assertLess(agree.index('ini_write_string("LANG"'), agree.index("dronline_files_lang() !="))
+        self.assertEqual(gml_body("dronline_files_flags").count("string(global.dro_seed)"), 2)
+        self.assertLess(gml_body("dronline_files_dr_ini").index("array_sort("),
+                        gml_body("dronline_files_dr_ini").rindex("md5_string_utf8("))
+
+    def test_first_copy_never_touches_what_is_there(self):
+        seed, copy = gml_body("dronline_files_seed"), gml_body("dronline_files_copy")
+        self.assertEqual(re.findall(r"file_delete\((\w+)\)", seed), ["mark", "test"])
+        self.assertEqual(re.findall(r"file_delete\((\w+)\)", copy), ["part", "to"])
+        self.assertIn('var to = _dir + _name;\n    var part = _dir + "copying.tmp";', copy)
+        # only a file that this copy made itself may be replaced
+        self.assertIn("if (made != there)\n            return 0;", copy)
+        # stopped at any point, the next start finds a missing file, never a wrong one or one it takes for somebody else's
+        steps = ["made != there", "file_copy(_name, part)", "md5_file(part) != own", "file_delete(to)",
+                 "ini_write_string(", "file_rename(part, to)"]
+        self.assertEqual(steps, sorted(steps, key=copy.index))
+        # the mark goes only after a pass that found nothing to copy, so the folder holds one state of the saves
+        self.assertRegex(seed, r"for \(var turn = 0; copied > 0; turn\+\+\)")
+        self.assertLess(seed.index("copied += did"), seed.index("file_delete(mark)"))
+        self.assertLess(seed.index("dronline_files_write_test(mark)"), seed.index("directory_create("),
+                        "without the mark an empty folder would count as finished")
+
+    def test_the_patcher_uses_the_file_check(self):
+        source = inspect.getsource(dp.patch)
+        self.assertIn("file_check(texts)", source)
+        self.assertRegex(source, r"module = .*\+ number_gml")
 
     def test_the_video_ends_in_the_same_frame_everywhere(self):
         # The end of the video must come from the lockstep clock on every machine: never from the runner's own

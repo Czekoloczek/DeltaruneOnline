@@ -80,8 +80,9 @@
  * Options: lag = extra one-way latency in ms added to every sent packet (testing), jitter = random extra
  * 0..jitter ms (testing), maxdelay = upper limit of the automatic delay (default 6, at most 7), slack = ms of one-way
  * latency that fit into a frame without waiting (default 16), session = the host's session flags (bit 0: immortal
- * SOUL): the host sends them in WELCOME and every machine applies the host's, so settings that change the game stay
- * the same everywhere (a client's own value is only logged).
+ * SOUL, bits 2 and 4-31: settings and hashes of the saves, dronline_files_flags in scr_dronline.gml): the host sends
+ * them in WELCOME and every machine applies the host's, so settings that change the game stay the same everywhere
+ * (a client's own value is only logged; the game compares the hashes).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -1068,13 +1069,13 @@ static void timeout_status(double timeout_ms)
 }
 
 /* Status and log once everybody is connected (lock held): the session flags in effect, and on a client whether they
- * differ from what its own dronline.ini asked for (the host's apply everywhere). */
+ * differ from its own (the host's settings apply everywhere; the game compares the saves in them). */
 static void connected_status(void)
 {
     update_status();
     logm("%s, session flags %u", is_host ? "all players connected" : "connected to host", (unsigned)session_flags);
     if (!is_host && session_flags != opt_session)
-        logm("session flags %u from the host apply here (dronline.ini on this machine asks for %u)",
+        logm("session flags %u from the host apply here (this machine's own are %u)",
              (unsigned)session_flags, (unsigned)opt_session);
     /* The game hashed frame 0 before it connected, and the host takes hashes only from a connected player. */
     if (!is_host && hash_frame[me][0] == 0) {

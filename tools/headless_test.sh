@@ -7,6 +7,8 @@
 # Usage: tools/headless_test.sh "<game folder>" [chapter=5] [seconds=40]
 # HOST_RES / CLIENT_RES="2560x1440": screen size of each side (default 1280x960).
 # HOST_KEYS="10:z 13:z 16:z": press keys in the host game at those seconds after start (xdotool).
+# The saves stay from run to run: the host's in its save folder, the client's in dronline_session inside its own. When
+# they no longer match, the client stops with a message (see its drnet.log); then run tools/local_test.sh again.
 # The save folders get debug=1, so each side also writes dronline_state.txt (instances per checkpoint).
 # LAG=40: 40 ms of extra latency per packet on each side (ping about 80 ms). DELAY=auto|<frames> (default auto).
 # HOST_SCRIPT / CLIENT_SCRIPT=<file.txt|file.bin>: that side plays this input script instead of the keyboard

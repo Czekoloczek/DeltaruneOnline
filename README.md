@@ -53,8 +53,9 @@ Every player runs the game on their own PC, and the games stay in sync by exchan
 7. **Online-only quality of life** (planned):
    - **shared camera that splits when players drift apart**: one camera while everyone is close, split
      screen once a player walks too far away.
-8. **Session start**: send the host's save, mod settings (`keyconfig_mod.ini`) and language to every player
-   automatically; for now they are copied by hand.
+8. **Session start**: a client plays on a copy of its saves and never writes to its own; the host's mod settings
+   (`keyconfig_mod.ini`) apply to everybody, and different saves or another language are found before the game starts
+   (done). Next: send the host's saves automatically; for now they are copied into `dronline_session` by hand.
 9. **Chapters 1 to 4**: port the patch; the hazard counts per chapter are in [docs/DESIGN.md](docs/DESIGN.md).
 
 The first prototype targets Chapter 5 and is tested with two copies of the game on one PC before going over a network.
