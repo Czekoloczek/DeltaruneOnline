@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """drnet.dll against packets that a normal game does not send, or that arrive in a bad order.
 
-  python3 native/test_packets.py [stranger] [crossed] [number] [overtaken] [relay] [delay]      default: all
+  python3 native/test_packets.py [stranger] [crossed] [number] [restart] [late] [overtaken] [relay] [delay]
+                                                                                       default: all
 
 test_drnet.exe is the game on one side or on both; this script is the rest and speaks the protocol of drnet.c itself.
 
@@ -12,8 +13,12 @@ test_drnet.exe is the game on one side or on both; this script is the rest and s
              goodbye arrives before that player's
   number     two games are player 2: the one that was there first keeps the place; if it crashed, the session starts
              with the other one, not with the dead one
+  restart    a host whose game says goodbye at the start of a chapter, before it waits for players: it welcomes
+             nobody before that and tells nobody goodbye
+  late       a LEAVE from a client that already plays is a late one of an earlier session and ends nothing
   overtaken  3 players: the host's goodbye arrives before another player's last input: the client still plays its
-             last frame, and when that input never comes, it gives up well before the 10 s timeout
+             last frame, and when that input never comes, it gives up well before the 10 s timeout; it names the
+             player who left also when the host's goodbye arrives before that player's
   relay      3 players: the host's goodbye goes out together with the other players' last input, unchanged
   delay      a delay setting that is too long for the resend window is cut to 7 frames, and the session runs
 
@@ -312,29 +317,68 @@ class Test:
         check(got[second] and got[third] and not got[first],
               "the session started with the crashed game of player 2", list(got.values()))
 
+    def restart(self):
+        """The host's Game End at the start of a chapter, before its game asks for the connection."""
+        host = self.game("host", 2, 1, 30, 0, 2, "127.0.0.1", "restart")
+        c = self.peer()
+        begin, last, got = time.monotonic(), 0, []
+        while INPUT not in got and time.monotonic() - begin < 20:       # up to the first frame the host plays
+            if WELCOME not in got and time.monotonic() - last > 0.2:
+                c.send(self.hello(2, 2))
+                last = time.monotonic()
+            data, _ = c.recv()
+            if data:
+                got.append(parse(data)[0])
+        check(got[:1] == [WELCOME] and got[-1] == INPUT and BYE not in got,
+              "the host said goodbye, or did not start to play", got)
+        for first in range(0, 48, WINDOW):
+            c.send(frames(2, 2, first, [1] * WINDOW))
+        _, out = self.end(host)
+        check("host done: 30 frames" in out, "the session of the restarted host does not run", out)
+
+    def late(self):
+        """A LEAVE from a client that plays: it comes from an earlier session of the same address and port."""
+        host = self.game("host", 2, 1, 60, 0, 2)
+        c = self.peer()
+        check(self.welcomed(c, 2, 2), "the host did not welcome the client")
+        c.send(frames(2, 2, 0, [1] * WINDOW))
+        time.sleep(0.3)
+        c.send(hdr(LEAVE, 2, 2))
+        time.sleep(1)                                       # the host waits for frame 16 now
+        for first in range(WINDOW, 80, WINDOW):
+            c.send(frames(2, 2, first, [1] * WINDOW))
+        _, out = self.end(host)
+        check("host done: 60 frames" in out, "a late LEAVE ended the session", out)
+
+    def playing(self, second):
+        """A client that is player 2 of 3 and waits for frame 24: the input of player 3 ends at frame 23, that of
+        player 1, the host, 15 frames after `second`."""
+        host = self.peer(PORT)
+        client = self.game("client", 3, 2, 30)
+        to = None
+        end = time.monotonic() + 20
+        while to is None and time.monotonic() < end:
+            data, addr = host.recv()
+            if data and parse(data)[0] == HELLO:
+                to = addr
+        check(to, "the client did not say HELLO")
+        host.send(hdr(WELCOME, 1, 3) + struct.pack("<I", 5), to)
+        for first in (0, second):
+            host.send(frames(1, 3, first, [1] * WINDOW), to)
+        host.send(frames(3, 3, 0, [2] * WINDOW), to)
+        host.send(frames(3, 3, 8, [2] * WINDOW), to)
+        seen = -1
+        end = time.monotonic() + 10
+        while seen < 24 and time.monotonic() < end:
+            data, _ = host.recv()
+            if data and parse(data)[0] == INPUT:
+                seen = parse(data)[2] + parse(data)[3] - 1
+        time.sleep(0.2)
+        return host, client, to
+
     def overtaken(self):
         for late in (True, False):
-            host = self.peer(PORT)
-            client = self.game("client", 3, 2, 30)
-            to = None
-            end = time.monotonic() + 20
-            while to is None and time.monotonic() < end:
-                data, addr = host.recv()
-                if data and parse(data)[0] == HELLO:
-                    to = addr
-            check(to, "the client did not say HELLO")
-            host.send(hdr(WELCOME, 1, 3) + struct.pack("<I", 5), to)
-            for first in (0, 14):                           # player 1 is done, player 3 is known up to frame 23
-                host.send(frames(1, 3, first, [1] * WINDOW), to)
-            host.send(frames(3, 3, 0, [2] * WINDOW), to)
-            host.send(frames(3, 3, 8, [2] * WINDOW), to)
-            seen = -1
-            end = time.monotonic() + 10
-            while seen < 24 and time.monotonic() < end:     # the client waits for player 3's frame 24
-                data, _ = host.recv()
-                if data and parse(data)[0] == INPUT:
-                    seen = parse(data)[2] + parse(data)[3] - 1
-            time.sleep(0.2)
+            host, client, to = self.playing(14)             # player 1 is done
             host.send(frames(1, 3, 14, [1] * WINDOW, BYE), to)
             begin = time.monotonic()
             if late:
@@ -346,6 +390,19 @@ class Test:
                 check("client done: 30 frames" in out, "the client gave up although the input was on its way", out)
             else:
                 check("left the game" in out and took < 5, f"the client needed {took:.1f} s to give up", out)
+            self.cleanup()
+
+        # player 3 left and the host stopped because of it: the client names player 3 in either order of the goodbyes
+        for order, left in (((3, 1), 3), ((1, 3), 3), ((1,), 1)):
+            host, client, to = self.playing(8)
+            for i, player in enumerate(order):
+                time.sleep(0.1 if i else 0)
+                host.send(frames(player, 3, 8, [1 if player == 1 else 2] * WINDOW, BYE), to)
+            begin = time.monotonic()
+            _, out = self.end(client)
+            took = time.monotonic() - begin
+            check(f"player {left} left the game" in out and took < 5,
+                  f"wrong player named, or late ({took:.1f} s), goodbyes of {order}", out)
             self.cleanup()
 
     def relay(self):
@@ -411,7 +468,7 @@ class Test:
 
 
 def main():
-    names = ["stranger", "crossed", "number", "overtaken", "relay", "delay"]
+    names = ["stranger", "crossed", "number", "restart", "late", "overtaken", "relay", "delay"]
     wanted = sys.argv[1:] or names
     if set(wanted) - set(names):
         sys.exit(__doc__)

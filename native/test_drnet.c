@@ -9,6 +9,8 @@
  *   without a word (as a killed game). The host must stop counting this player (issue #58, test_handshake.sh).
  *   After the goodbye it lingers 0.5 s, as a closing game does, so with lag_ms the HELLOs still in the lag queue
  *   reach the host after the goodbye; the host must ignore them.
+ *   quit_at "restart" (a host): as DELTARUNE at the start of a chapter, call drnet_bye 1.5 s after drnet_start and
+ *   ask for the connection only after that. Nobody may be welcomed, or told goodbye, before (test_packets.py).
  * While connecting, a host of 3 prints "lobby: N of 3 players here" each time drnet_lobby (the waiting screen's
  * count) changes.
  * delay -1 (default) = automatic. lag_ms adds test latency to every packet this side sends.
@@ -54,11 +56,12 @@ int main(int argc, char **argv)
         if (strcmp(argv[ai], "-game") == 0 && ai + 1 < argc) { ai++; continue; }
         pos[npos++] = argv[ai];
     }
-    if (npos < 4) { printf("usage: %s host|client players me frames [lag_ms] [delay] [ip] [quit_at|lobby|lobby-crash] [-game path]\n", argv[0]); return 2; }
+    if (npos < 4) { printf("usage: %s host|client players me frames [lag_ms] [delay] [ip] [quit_at|lobby|lobby-crash|restart] [-game path]\n", argv[0]); return 2; }
     const char *role = pos[0]; int players = atoi(pos[1]), me = atoi(pos[2]), frames = atoi(pos[3]);
     double lag = npos > 4 ? atof(pos[4]) : 0, dly = npos > 5 ? atof(pos[5]) : -1;
     const char *ip = npos > 6 ? pos[6] : "127.0.0.1";
-    int quit_at = npos > 7 ? atoi(pos[7]) : -1;
+    int restart = npos > 7 && strcmp(pos[7], "restart") == 0;
+    int quit_at = npos > 7 && !restart ? atoi(pos[7]) : -1;
     const char *lobby_quit = npos > 7 && strncmp(pos[7], "lobby", 5) == 0 ? pos[7] : NULL;
     int f, p;
     unsigned long long sum = 1469598103934665603ull;
@@ -103,6 +106,7 @@ int main(int argc, char **argv)
         if (!crash) { bye("test lobby quit"); Sleep(500); }
         ExitProcess(0);
     }
+    if (restart) { Sleep(1500); bye("test restart"); Sleep(300); printf("restarted\n"); }
     printf("%s: connecting...\n", status());
     /* like the game: one drnet_connect_poll per 33 ms frame (it draws its waiting screen in between) */
     while ((r = connect_poll(30000)) == 0) {

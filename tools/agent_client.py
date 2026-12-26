@@ -51,7 +51,7 @@ AGENT_BUTTONS = input_script.BUTTONS[:7]    # action bits 0 to 6; the higher bit
 MAX_STEPS = 60          # steps in one input command
 MAX_FRAMES = 3600       # frames in one step
 MAX_QUEUED = 10         # input commands in the game's queue
-MAX_DELAY = 7           # frames the lockstep can hold input back before the game applies it
+MAX_DELAY = 30          # frames the lockstep can hold input back before the game applies it (now 7, once 30)
 DEFAULT_PORT = 8765
 
 

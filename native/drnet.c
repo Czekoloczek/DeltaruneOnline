@@ -160,6 +160,10 @@ static uint64_t rival_us[MAXP + 1];         /* ... and when another game last as
 static struct sockaddr_in left_addr[MAXP + 1];  /* host, before connected: where a client's LEAVE came from */
 static uint64_t left_us[MAXP + 1];          /* ... and when (0 = none) */
 static int said_hello;                      /* client: has sent HELLO since drnet_start (only then is LEAVE sent) */
+/* Host: the game has asked for the connection since drnet_start (drnet_connect_poll, drnet_connect). Nobody is welcomed
+   before that: until then DELTARUNE can still fire Game End at the start of a chapter, and that goodbye would end the
+   session for a player who has just come in, although this game goes on. */
+static int asked;
 static int32_t frame_of[MAXP + 1][RING];    /* which frame the slot currently holds */
 static uint16_t bits_of[MAXP + 1][RING];
 static uint32_t aux_of[MAXP + 1][RING];
@@ -725,6 +729,7 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
            number another game asked for counts only once it has called again: if it crashed, the session would start
            with the dead game, and the new one could not get in any more. */
         lobby_forget_silent(now);
+        if (!asked) all = 0;
         for (q = 2; q <= players; q++) if (!have_peer[q] || hello_us[q] <= rival_us[q]) all = 0;
         if (all) {
             fill_hdr(&w.h, T_WELCOME, 1);
@@ -744,9 +749,10 @@ static void handle(const char *buf, int len, const struct sockaddr_in *from, uin
                 logm("player %d left before everybody was there (goodbye): no longer counted", h->player);
             }
         } else if (connected && h->player >= 2 && h->player <= players && have_peer[h->player] &&
-                   same_addr(&peer[h->player], from) && !gone[h->player]) {
+                   same_addr(&peer[h->player], from) && !gone[h->player] && last_known(h->player) < 0) {
             /* The LEAVE and this host's WELCOME crossed: that client never started playing, so the others would wait
-               for its first input until the 10 s timeout. It counts as a goodbye without input. */
+               for its first input until the 10 s timeout. It counts as a goodbye without input. From a client whose
+               input is here it is a late one of an earlier session: a client that plays says goodbye with BYE. */
             gone[h->player] = 1; bye_last[h->player] = -1; bye_us[h->player] = now;
             logm("player %d left just as everybody was there", h->player);
             SetEvent(ev_input);
@@ -1034,7 +1040,7 @@ EXPORT double drnet_start(double host_flag, double port, double nplayers, double
         have_peer[1] = 1;
     }
     session_flags = is_host ? opt_session : 0; session_known = 0;
-    connected = 0; connect_err = 0; said_hello = 0; last_reject[0] = 0; reject_logged = 0; sends_logged = 0; next_target = 0; held_bits = 0; held_aux = next_aux = 0; last_frame = sample_frame = -1; sample_put = 1; desync_at = -1; qcount = 0;
+    connected = 0; connect_err = 0; said_hello = 0; asked = 0; last_reject[0] = 0; reject_logged = 0; sends_logged = 0; next_target = 0; held_bits = 0; held_aux = next_aux = 0; last_frame = sample_frame = -1; sample_put = 1; desync_at = -1; qcount = 0;
     srand((unsigned)now_us());
     running = 1;
     thr = CreateThread(NULL, 0, net_thread, NULL, 0, NULL);
@@ -1089,6 +1095,7 @@ EXPORT double drnet_connect_poll(double timeout_ms)
         logm("connect: begin, polled every frame (timeout %g ms)", timeout_ms);
     }
     lock();
+    asked = 1;
     if (connect_err) {
         done = -1;
     } else if (connected) {
@@ -1144,6 +1151,7 @@ EXPORT double drnet_connect(double timeout_ms)
     while (GetTickCount() - start < (DWORD)timeout_ms) {
         int done = 0;
         lock();
+        asked = 1;
         if (connect_err) {
             done = -1;
         } else if (connected) {
@@ -1218,8 +1226,12 @@ EXPORT double drnet_exchange(double frame, double my_bits)
         uint64_t now;
         lock();
         ready = 1; left = 0;
-        for (p = 1; p <= players; p++) if (!has_input(p, f)) { ready = 0; if (gone[p]) left = p; }
         now = now_us();
+        for (p = 1; p <= players; p++) if (!has_input(p, f)) {
+            ready = 0;
+            /* with 3 players the host may have stopped because the other client left: that goodbye gets a moment too */
+            if (gone[p] && (p > 1 || is_host || players == 2 || now - bye_us[1] > BYE_GRACE_US)) left = p;
+        }
         /* a client gets the other clients' input only through the host: once the host left, nothing missing arrives,
            apart from packets that its goodbye overtook */
         if (!ready && !left && !is_host && gone[1] && now - bye_us[1] > BYE_GRACE_US) left = 1;
