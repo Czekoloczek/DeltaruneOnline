@@ -31,11 +31,15 @@ it loads ("Unable to find function", seen in the first build of this change).
 1. Every machine reads **its own** keyboard and gamepad and turns them into **action bits** of its local
    player, using its own key config (bit 0 down, 1 right, 2 up, 3 left, 4 confirm, 5 cancel, 6 menu,
    7 teleport, 8–10 F1–F3).
-2. The bits of all players are combined into a **virtual keyboard**: player *p*'s action *a* presses
-   `global.input_k[base_p + a]`. All virtual gamepads report "disconnected", so the game and the mod
-   only ever see the virtual keyboard.
-3. The patcher rewrites every built-in input read to the `dro_*` functions, which answer from the
-   virtual keyboard (or pass through to the real device when the online mode is off).
+2. Where the game asks for a key by its slot in the key table (`sunkus_kb_check(global.input_k[200])`), the
+   patcher passes the slot on (`dro_slot_check(200)`), and the answer comes straight from the action bits of the
+   slot's player. The key itself plays no part in it, so two players may have the same key (player 1 on WASD, which
+   is also player 2's default). The key config should still be the same on every machine (see "Session start"): the
+   virtual keyboard below is keyed by it, and dialogue shows the names of the keys.
+3. For every other question about the keyboard, the bits of all players are combined into a **virtual keyboard**:
+   player *p*'s action *a* presses `global.input_k[base_p + a]`. All virtual gamepads report "disconnected".
+   The patcher rewrites every built-in input read to the `dro_*` functions, which answer from it (or pass through
+   to the real device when the online mode is off).
 4. `randomize()` / `randomise()` becomes `dro_randomize()`, which seeds every machine with the same seed and, like
    `randomize()`, returns it: the game may use the value (Chapter 5's canopy shadows seed the generator with it again).
    Every `dro_*` stand-in for an engine function that returns a value must return one online too;
@@ -58,7 +62,8 @@ last 16 frames, so a lost packet is covered by the next one. During the handshak
 refusing to start if `data.win` cannot be read — and the host rejects clients with a build, protocol or player-count
 mismatch (showing both SHA-256 hash prefixes on a `data.win` mismatch) while keeping the lobby open for valid peers
 so an incompatible or stray packet cannot abort a session. `WELCOME` carries the host's session flags (bit 0: immortal
-SOUL, bit 1: leash, both below), and every machine applies the host's, so a setting that changes the game cannot differ between
+SOUL, bit 1: leash, both below; bits 2 and 4 to 31: settings and hashes of the saves, see "Session start"), and
+every machine applies the host's, so a setting that changes the game cannot differ between
 players. All players must update `drnet.dll` together: mixing protocol 4 and protocol 5 peers is refused as a
 version mismatch, and mixing protocol 3 with a newer one can still hit the connection timeout on the protocol-3 side.
 State fingerprints are exchanged every 30 frames to detect desyncs.
@@ -102,8 +107,28 @@ that is a frame behind still reach the same last frame. Every machine changes ch
 fires Game End too, but the game goes on, so `dro_game_restart` suppresses that goodbye, and a player who sends
 input newer than their goodbye counts as back. Older input that arrives after the goodbye (sent just before it, or
 reordered) does not. With 3 players, a client gets the other client's input only through the host, so once the host
-said goodbye, a client counts any missing input as "left". A crash or a killed process sends nothing, so the 10 s
-timeout remains for those.
+said goodbye, a client counts any missing input as "left". The host therefore sends the other players' last inputs
+along with its goodbye, and a client gives packets that the goodbye overtook 250 ms to arrive. That holds for the other
+client's goodbye too: the host may have stopped because of it, and the message then names the player who left first. A
+crash or a killed process sends nothing, so the 10 s timeout remains for those.
+
+The host welcomes nobody before its own game waits for the players (the first `drnet_connect_poll`), although its
+network thread already hears them: up to then DELTARUNE can still fire Game End while it starts a chapter, and that
+goodbye would end the session for a player who has just been welcomed.
+
+**Packets from elsewhere.** The host takes a player's input, goodbye and hashes only from the address that said `HELLO`
+for that player, and only once everybody is in; a client takes them only from the host. Otherwise a game of an earlier
+session that is still closing would end the new one with its goodbye. A client repeats its hash of frame 0, which it
+sent before it was connected. If two games say `HELLO` with the same player number, the one that is here keeps it as
+long as it goes on calling, and the host's waiting screen says that two players use the same number. Once the second
+game has asked, the host starts the session only after the first one has called again: if the first one crashed, it is
+silent, and the second one gets its place after 1 s instead of being shut out of a session with a dead game. The number
+is a setting and proves nothing: there are no passwords, so any game with the same build that can reach the host's port
+can take a free place. The network between the players should be private, such as a WireGuard VPN. The address check
+does not tell two sessions between the same address and port apart, because packets carry no session number (that needs
+a new protocol): a goodbye of the old host that arrives after a new host took over its port stops a client that is
+still calling, which then has to join again, and a late `LEAVE` from a client's old game stops the host if the new one
+got the same port and has not sent its first input yet.
 
 **Leaving before everybody is there** (issue #58). With 3 players the host welcomes nobody until both clients have
 said `HELLO`, so a client can leave while the host still waits for the other one. If the host went on counting it, it
@@ -116,11 +141,19 @@ screen's count (`drnet_lobby`) drops with it, and a client that was only slow co
 `HELLO` sent before the `LEAVE` but arriving after it (reordered, or held in the test lag queue) would count a player
 who is gone, so for 2 s after a `LEAVE` the host ignores `HELLO` from that address, also when the `LEAVE` overtook all
 of them; a game that starts again gets a new port. A client sends `LEAVE` only once it has said `HELLO`, so the Game
-End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. With 2
-players this cannot happen, since the host connects the moment its only client says `HELLO`. Protocol-5 builds from
-before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol change. What remains is a
-client that crashes in the 2 s before the last player arrives, and a `HELLO` from before a `LEAVE` that arrives more
-than 2 s late.
+End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. A `LEAVE`
+that crosses the host's `WELCOME` arrives when the host already plays, also with 2 players; it counts as a goodbye
+without input, so the host stops at once and tells the others who left. The host ignores a `LEAVE` from a client whose
+input it has: that is a late one of an earlier session, because a client that plays says goodbye with `BYE`. A client
+whose `WELCOME` got lost hears only that goodbye: it stops waiting then, because the host's port closes and nothing
+answers its `HELLO` any more. With 3 players it waits 250 ms first, so that it can name the player who left even if that
+goodbye arrives after the host's.
+Protocol-5 builds from before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol
+change. What remains is a client that crashes in the 2 s before the last player arrives (unless it was started again
+and has already asked for its place, see above), and a `HELLO` from before a `LEAVE` that arrives more than 2 s late.
+
+Neither `delay` nor `maxdelay` can be more than 7 frames: a packet repeats the last 16 frames, and after a lost packet
+that covers what the others may still miss only while two machines' delays add up to 14 at most.
 
 `delay=<frames>` in `dronline.ini` fixes *D* instead; with a fixed 0 the game waits out the network every
 frame and slows down above roughly 30 ms ping.
@@ -175,6 +208,32 @@ state), obj_dashpath (the mod draws it at heart 1 for every player) and the mod'
 (also always at heart 1). The patcher prints how many calls it changed per object after "other players' SOULs
 drawn faint".
 
+## FIGHT bar
+
+The timing bar has the same problem as the SOUL: a press reaches the shared simulation *D* frames after its player
+pressed, and by then the bolts are *D* frames further, so at 80 ms ping a perfect press counted as one or two frames
+late (issue #14). It is solved the same way: a press counts where its player saw the bolt, on every machine.
+
+- **What is sent.** While the bar (`obj_attackpress`) is there, every machine sends the number of the frame its input
+  was read in, as the event that otherwise carries a hit (`drnet_set_aux`; the packets do not change). An instance number is
+  far below bit 29; bit 29 marks a frame number, bit 30 the frame of a press. When a frame's input is applied, everybody
+  gets its age from it (`dronline_take_event`), the same number on every machine.
+- **How it is judged.** The patcher marks whose button each check in the bar's Draw reads (`dronline_pressed`), and
+  the two scripts that look for a bolt near the target use the bar's position of that many frames ago
+  (`dronline_press_age`). The burst appears there too.
+- **Missed bolts.** The game gives a bolt up when it is 5 frames past the target. A press may still be on its way
+  then, so a bolt goes only when the oldest input of all players can no longer hit it (`dronline_press_late`). It is
+  invisible by then, so the only change on the screen is that the attack starts up to *D* frames later.
+- **A changing delay.** When the delay shrinks, two samples go out as one, and a frame has room for one event. So the
+  delay waits for a frame without a hit or a press before it shrinks (`update_delay` in `drnet.c`): what gives way is
+  only a frame number, to a newer one, a press or a hit. `native/test_merge.sh` checks this.
+  When it grows, one sample fills several frames and only the first carries the frame number. In each further one the
+  input is a frame older, so a bolt is not given up while a press may still be on its way.
+- Without a delay, offline, in solo and in replays the age is 0 and the bar works as in the game.
+
+The hooks are all or nothing (`fight_hooks`); the patcher prints them after "FIGHT bar hooks". What stays delayed: the
+player sees the burst *D* frames after the press.
+
 ## Immortal SOUL (test aid)
 
 `immortal=1` in `[online]` keeps the party alive, so an AI player (`tools/deepseek_player.py`, which cannot dodge
@@ -220,16 +279,60 @@ Online the client used 98 % (main) and 101 % (now): it never waits in `drnet_exc
 because the host's input is always there first. The host waits 5–24 ms a frame for the client, and that wait now
 sleeps: host 69 % → 42 % (main thread 61 % → 34 %). drnet's own threads used 1 % or less before and 0 % now.
 
-Session start: all machines must start from the same files (save, `dr.ini`, key config) and the same seed.
-For now copy the host's save folder to the clients by hand; sending it automatically is planned. Two files in that
-folder change gameplay and are easy to forget when the transfer is automated:
+Session start: all machines must start from the same files (saves, `dr.ini`) and the same seed. The key config should
+be the same too; a difference only gives a warning.
+The host plays on its own files. **A client plays on a copy of its saves** in the folder `dronline_session` inside the
+save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so a session never writes to the client's own saves:
 
-- **`keyconfig_mod.ini`**, the Local Multiplayer settings: `SHARE_INV` (shared inventory), `EASIER_BOSS`,
+- The game opens files through six engine functions, 27 calls in Chapter 5 with the mod. The patcher turns them into
+  `dro_ini_open`, `dro_file_exists` and so on, and `dro_save_name` puts the folder in front of every name without a
+  path. The build stops when code can reach a file in another way (`file_check`), because a client could then write to
+  its own saves without a word. Chapters 1 to 4 pass the check too.
+- The first start makes the folder and copies the client's own saves and settings into it (`dronline_files_seed`). A
+  copy that was interrupted goes on at the next start. The file `dronline_session.seeding` marks it and holds the hash
+  of every file the copy made, so a copy whose original changed since is made again, and the folder never mixes two
+  states of the saves. A file that somebody put into the folder is never overwritten; only the names that start with
+  `dronline_` are the mod's own there. Later sessions go on from the folder. If it can't be written, the mark doesn't
+  keep a hash, or another program holds the old copy of a file or the mark so that they can't be replaced or deleted,
+  the game says so and starts offline, on the own saves. The next start goes on with the copy.
+- The host sends its gameplay settings, its language and short hashes of its seed, saves and key settings in the
+  session flags of WELCOME (`dronline_files_flags`). Before the first shared frame a client takes over the settings,
+  also in the folder's `keyconfig_mod.ini`, and reads them back: a file that can't be written would bring the old ones
+  back with the next loaded save, so the client closes then. With another language it stores the host's and asks for a
+  new start (the texts are loaded before the connection exists). With another seed or other saves it closes and says
+  what to do.
+  Other key settings only give a warning (log, and the status line for the first 30 s). They matter where dialogue or
+  a prompt names a key, where a prompt waits for any key, in the key settings menu, and in the rhythm game, which swaps
+  its buttons when confirm and cancel are swapped. Only `keyconfig_0.ini` to `keyconfig_2.ini` are compared.
+- The hash of the saves (13 bits: one in 8192 different saves passes) covers slots 0 to 5 of this chapter and the one
+  before, and `dr.ini` without the clock times of the saves, the slots of other chapters, the note whether the intro
+  video was watched, and `[VHS]`, which chapter 3 writes and chapter 5 never reads. The order of its lines does not count, because the engine turns it around with every write. The
+  seed is in this hash too: its own 4 bits are only there for a clear message, and one in 16 seeds would pass them.
+  `drnet.log` lists every file's hash.
+- Slot 9, the game's own last save, is copied but not compared: it differs as soon as the host plays alone for a moment.
+  The game reads it only after a game over (`scr_tempload`), and writes it before: whenever it loads a save, and when
+  the party lands in a Dark World. A game over earlier than that leads to the hospital in Chapter 5, without slot 9.
+- The files are compared once everybody is connected, so a client that can't play along ends the attempt for the others
+  too, and everybody starts again. The host could refuse it earlier only if `HELLO` carried the hashes, which needs a
+  new protocol; sending the files (issue #15) makes the comparison unnecessary.
+- A player who was a client can host the same co-op game with `saves=session`: the host then plays on the folder too,
+  and says so in bit 2, so that the message below names the right source.
+- Still by hand: when the saves differ, the client deletes `dr.ini` and all `filech*` in the folder and copies the
+  host's `dr.ini`, `filech*` and `keyconfig_*.ini` into it (from the host's save folder, or with `saves=session` from
+  the folder that the host's `drnet.log` names in the line `session files: this host plays on its copy in ...`). The
+  folder is the client's only copy of the co-op progress, so it keeps a copy first when its own is the newer one.
+  Sending the files is the next step (issue #15).
+
+Two files change gameplay although they are not saves:
+
+- **`keyconfig_mod.ini`**, the Local Multiplayer settings: `SHARE_INV` (one invincibility timer after a hit
+  for all players instead of one each), `EASIER_BOSS`,
   `OLD_RHYTHM` (old rhythm game), `PREF_RALSEI`, `P2_FEATHER_INVERT` / `P3_FEATHER_INVERT`. Colours and
   controller numbers are local only. `PLAYER_AMOUNT` does not need copying: online, the player count comes from
-  `players` in `dronline.ini`. It is set when the network starts, and the patcher turns the mod's reads of
-  `PLAYER_AMOUNT` (new game, loading a save, the config menu) into `dro_ini_player_amount`, which returns the
-  session's count. F1–F3 still change it during play; they travel as input, so every machine applies them.
+  `players` in `dronline.ini`. The mod sets it whenever it starts or loads a game, first to its own default of 3 and
+  then from this file, if there is one. The patcher turns the default into `dro_player_amount` and the reads into
+  `dro_ini_player_amount`, and both return the session's count, so a PC without the file plays with it too.
+  F1–F3 still change it during play; they travel as input, so every machine applies them.
 - **`true_config.ini`**, which holds the language (`LANG`). English and Japanese text have different lengths, so
   dialogue would end on different frames. Without the file the game picks the language from the OS locale, so a
   Japanese Windows starts in Japanese.
@@ -253,18 +356,23 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
 - `python3 -m unittest discover -s tests -v` (standard library only):
   - `tests/test_patcher.py`: the rewrite rules (word boundaries, idempotence, only `PLAYER_AMOUNT` among the mod's
     settings), the obj_heart hooks and the immortal SOUL guards, including "all or nothing" when the game's
-    code looks different, and the faint SOULs of the other players (which heart a draw belongs to, nothing
-    but the alpha changes). The GML snippets are written for the tests and only imitate the game's code.
+    code looks different, the faint SOULs of the other players (which heart a draw belongs to, nothing
+    but the alpha changes), and the session files (the build stops when code can reach a save without the module; the
+    chapter number). The GML snippets are written for the tests and only imitate the game's code.
   - `tests/test_camera_scan.py`: the own camera (`patcher/camera_scan.py`): which drawing code gets the shared camera,
     which objects keep the own one off, and the hooks that switch between the two, on snippets of the same kind. A
     file of its own because the whole-repository DeepSeek review (`tools/deepseek_review.py`) skips any file with
     more than 150 000 characters.
-  - `tests/test_consistency.py`: every function the patcher points the game at exists in `gml/scr_dronline.gml`,
+  - `tests/test_consistency.py`: a client's file functions all go through `dro_save_name`, and the host's settings
+    land in the right globals. Every function the patcher points the game at exists in `gml/scr_dronline.gml`,
     and every `drnet_*` call is exported by `native/drnet.c` and registered in `add_extension.csx` with the same
     types, with no function of more than 4 arguments taking a string (the pitfalls below). Every option the GML
     passes to `drnet_option` is one `drnet.c` knows, and every `dronline.ini` key the GML reads is in
     `config/dronline.ini.example` and in the settings comment of `gml/scr_dronline.gml`.
-- `sh native/build.sh && sh native/test_pair.sh [lag_ms] [frames] [players] [late_s]`: runs `test_drnet.exe` as a
+- `sh native/build.sh && sh native/test_merge.sh`: puts made-up samples and events into frames while a made-up ping
+  moves the delay up and down, and fails if a button, a hit or a FIGHT bar press gets lost, or if a press comes with
+  the wrong frame number.
+- `sh native/test_pair.sh [lag_ms] [frames] [players] [late_s]`: runs `test_drnet.exe` as a
   host and its clients and fails unless every side ends with the same checksum of all received input and no
   desync, and uses the host's session flags (the host asks for 5, the clients for 0). With `late_s`, the last client starts that many seconds after the others. On Linux it uses Wine
   (`WINE=…/GE-Proton…/files/bin/wine` tests Proton's Wine), on Windows (Git Bash, `CC=gcc`) it runs natively. CI
@@ -277,6 +385,12 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
   `LEAVE`, with `LEAVE` and 300 ms test latency (so its last `HELLO`s reach the host after the `LEAVE`), and killed
   without a word (`test_drnet … lobby` / `lobby-crash`). The host's count of players (`drnet_lobby`) must drop back,
   the host must wait for a new player 2 instead of starting with player 3 alone, and all three must end in sync.
+- `python3 native/test_packets.py`: a script plays the missing side and sends what a normal game does not send: a
+  stranger's goodbye, input and hash, a `LEAVE` that crosses `WELCOME` (with 3 players also when a `WELCOME`
+  gets lost, with the goodbyes in either order), two games with the same player number (also when the first one
+  crashed), a `LEAVE` from a client that already plays, a host's goodbye that overtakes another player's last input or
+  goodbye, and a delay setting above the limit. It also has a host whose game says goodbye before it waits for the
+  players, as at the start of a chapter, and compares the input that the host passes on with what was sent.
 - `python3 native/test_agent.py [solo] [long] [online]`: the Agent API of the DLL, with `test_agent.exe` standing
   in for the game (see "Agent API" below). About a minute; CI runs it on Linux under Wine and on Windows.
   `tests/test_agent_client.py`, among the unit tests, covers `tools/agent_client.py` without a game or a network
@@ -297,7 +411,8 @@ On Windows both copies share one save folder (`%LOCALAPPDATA%\DELTARUNE`), so th
 `tools\local_test.bat "<game folder>"` creates `dronline_host.ini` and `dronline_client.ini` (client connects to
 127.0.0.1) and starts both copies; choose Chapter 5 in each window. Without the variable, or without the
 matching file, a copy uses `dronline.ini` and `drnet.log` as before. Windows passes environment variables on to
-child processes, so the role should survive the launcher's chapter change too.
+child processes, so the role should survive the launcher's chapter change too. The host saves into the shared folder,
+the client into `dronline_session_client`.
 
 ## Testing without a network: record and replay
 
@@ -386,8 +501,9 @@ the host and one on the client; not yet between two PCs or across a chapter chan
   step's last frames. A held sample has no frame yet, so its `done` waits until `assign()` has written it.
 - **Chapter change.** The new game process listens on the same port. The listener is exclusive
   (`SO_EXCLUSIVEADDRUSE`), and Windows keeps such a port busy while a connection accepted on it still lives. So
-  `dro_game_change` calls `drnet_agent_stop()`, which closes the connection with a reset and the port, and a
-  game that finds the port busy at its start tries again every second (`dronline_agent_poll`).
+  `dro_game_change` calls `drnet_agent_stop()`, which closes the port and then the connection with a reset, and a
+  game that finds the port busy at its start tries again every second (`dronline_agent_poll`). The port goes first
+  because an agent connects again as soon as its connection breaks, and must not get through to the old port.
 - **Who may connect.** Any program on the PC: there is no password, which is why the key is off by default. A
   browser is kept out by the first line: a connection that does not start with a JSON object, as every HTTP
   request does not, gets one error and is closed. The socket is not inheritable (see "The socket must not be
@@ -397,7 +513,8 @@ the host and one on the client; not yet between two PCs or across a chapter chan
 stands in for the game, calls the DLL in the order the GML does and moves a point with the input it gets. The
 script checks the replies and their order, about 45 kinds of refused command, the limits, `clear`, a second
 connection, input that ends with its connection, an HTTP request, the port closed and opened again while the
-agent still holds its old connection, replies of 300 KB, and, with a host and a client in lockstep, that `done`
+agent still holds its old connection, an agent that connects again right after closing (with the worst timing, which
+a busy computer only has now and then, and with up to 1 MB still unread), replies of 300 KB, and, with a host and a client in lockstep, that `done`
 shows exactly the frames of the input, also while the automatic delay grows and shrinks.
 
 ## Determinism hazards
@@ -705,7 +822,9 @@ machine (this caused a 1-pixel desync in the intro), so online every audio state
 lockstep frame counter: position = offset + frames since start / 30 × pitch, with pause, resume, stop,
 set-position and pitch tracked per sound instance. The real sound still plays normally. A sound that ends on its
 own is dropped from that table 10 s later (checked every 300 frames, the same on every machine), so the table
-does not grow with every text sound and step of a long session.
+does not grow with every text sound and step of a long session. Music that the game frees without stopping it
+(`audio_destroy_stream`, for example after a door has faded it out) leaves the table at once
+(`dro_audio_destroy_stream()`): a loop has no end of its own, and rooms start their music only when none plays.
 
 `audio_sound_length` of a playing sound comes from that table too (`dro_audio_length()`): a sound that has ended is
 unknown to the audio device, and each machine's device ends it at its own time.
@@ -745,3 +864,6 @@ video): the same, with and without 80 ms. Windows: the video shows in both copie
 the port needs its length in `dronline_video_length()`.
 
 Local-only keys (`Esc` held to quit, `F4` fullscreen) read the real keyboard; they do not change game state.
+Only these two questions do: a newly pressed `Esc` and the Windows key (`keyboard_key`) also cancel in the mod's key
+settings, which every machine must do in the same frame, so there they count as not pressed. Online those settings
+can only give an action a key that some player already uses, because no other key is sent.

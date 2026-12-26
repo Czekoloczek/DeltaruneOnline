@@ -48,15 +48,17 @@ Every player runs the game on their own PC, and the games stay in sync by exchan
 
 6. **Own SOUL**: your heart reacts without delay and is hit where you see it (done for the red SOUL), and the
    other players' hearts are drawn faint (`other_souls` in `dronline.ini`, default 0.1, 0 hides them; checked in
-   an online two-player battle); next: your character in the overworld and the FIGHT timing bar.
+   an online two-player battle). A press on the FIGHT timing bar counts where you saw the bolt. Next: your
+   character in the overworld.
 7. **Online-only quality of life** (planned):
    - **players off screen**: an arrow at the screen edge points to every character you can't see, your own
      included (`arrows=1`, the default); optionally players 2 and 3 can't walk off the screen (`leash=1`, set by
      the host); optionally your screen follows your own character when it walks away from the others
      (`camera=own`), wherever the patcher can show that this cannot change the game (docs/DESIGN.md, "Players off
      screen"). Tried with two copies of the game on one PC.
-8. **Session start**: send the host's save, mod settings (`keyconfig_mod.ini`) and language to every player
-   automatically; for now they are copied by hand.
+8. **Session start**: a client plays on a copy of its saves and never writes to its own; the host's mod settings
+   (`keyconfig_mod.ini`) apply to everybody, and different saves or another language are found before the game starts
+   (done). Next: send the host's saves automatically; for now they are copied into `dronline_session` by hand.
 9. **Chapters 1 to 4**: port the patch; the hazard counts per chapter are in [docs/DESIGN.md](docs/DESIGN.md).
 
 The first prototype targets Chapter 5 and is tested with two copies of the game on one PC before going over a network.
@@ -142,7 +144,9 @@ From a review of the Chapter 5 code (game patch 0.253 + Local Multiplayer v19):
   them and says so.
   `bash tools/setup_env.sh` installs what it needs (Python 3.11+, mingw-w64, Wine).
 - Test with two copies of the game on one PC before testing over a network.
-- Claude reviews every pull request on its own. For a second opinion from DeepSeek, PolskiKapsel or Czekoloczek
+- Claude reviews every pull request from a branch of this repository on its own. A pull request from a fork gets no
+  review, because GitHub keeps the token from its runs, so the review check fails and says so; someone with write
+  access can push the commits to a branch here and open a pull request from it. For a second opinion from DeepSeek, PolskiKapsel or Czekoloczek
   (the only logins on the workflow's list) comments `/deepseek-review` on the pull request (options:
   `model=flash|pro`, `reasoning=none|low|high|max`). A manual run of DeepSeek Review with scope `repo` reviews the
   whole repository instead, in five parts, and puts the report on the run's page (`parts`, such as `1,2`, repeats

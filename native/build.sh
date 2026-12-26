@@ -9,6 +9,8 @@ CC=${CC:-x86_64-w64-mingw32-gcc}
 "$CC" -O2 -shared -static-libgcc -Wall -o build/drnet.dll drnet.c -lws2_32 -luser32
 # Standalone lockstep test (native/test_pair.sh runs it under Wine, or natively on Windows)
 "$CC" -O2 -static-libgcc -Wall -o build/test_drnet.exe test_drnet.c
+# How samples and events go into frames while the delay changes (native/test_merge.sh)
+"$CC" -O2 -static-libgcc -Wall -o build/test_merge.exe test_merge.c -lws2_32 -luser32
 # A stand-in game for the Agent API test (native/test_agent.py)
 "$CC" -O2 -static-libgcc -Wall -o build/test_agent.exe test_agent.c
-echo "built native/build/drnet.dll, native/build/test_drnet.exe and native/build/test_agent.exe"
+echo "built native/build/drnet.dll, test_drnet.exe, test_merge.exe and test_agent.exe"

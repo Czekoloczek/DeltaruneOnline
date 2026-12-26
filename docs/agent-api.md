@@ -22,9 +22,10 @@ key, or `agent=0`: nothing is opened, and the game behaves as before.
 
 `drnet.dll` then listens for TCP connections on **127.0.0.1:\<port\>**, this computer only. The agent is a program
 on the same PC; under Proton it can be a Linux program, because Wine's sockets are the host's. One agent at a time:
-while one is connected, another connection is answered with `another agent is connected` and closed.
+while one is connected, another connection is answered with `another agent is connected` and closed. An agent that
+closes its connection can connect again at once.
 
-A chapter change starts a new game process. The game closes the agent's connection and the port just before it,
+A chapter change starts a new game process. The game closes the port and the agent's connection just before it,
 and the new process opens the port again, so the agent connects again and may have to try for a few seconds. If
 the port is still busy when the game starts, the game tries again every second.
 

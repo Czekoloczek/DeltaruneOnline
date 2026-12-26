@@ -113,6 +113,7 @@ class RewriteRules(unittest.TestCase):
                    "snd = dro_audio_play_sound_on(em, mus, 1, 0); dro_audio_play_sound(snd_x, 1, 0);", 2)
         self.check("if (!audio_is_playing(s)) audio_stop_all();",
                    "if (!dro_audio_is_playing(s)) dro_audio_stop_all();", 2)
+        self.check("audio_destroy_stream(stream);", "dro_audio_destroy_stream(stream);", 1)
 
     def test_audio_length(self):
         self.check("t = audio_sound_length(snd) * 3;", "t = dro_audio_length(snd) * 3;", 1)
@@ -139,11 +140,38 @@ class RewriteRules(unittest.TestCase):
         src = "function scr_get_video_ini_value()\n{\n    return 1;\n}\nscr_set_video_ini_value(0);"
         self.check(src, src, 0)
 
+    def test_save_files(self):
+        self.check('if (file_exists("a")) { ini_open("a"); file_copy("a", "b"); file_delete("a"); }',
+                   'if (dro_file_exists("a")) { dro_ini_open("a"); dro_file_copy("a", "b"); dro_file_delete("a"); }', 4)
+        self.check('f = file_text_open_read(n); g = file_text_open_write(n);',
+                   'f = dro_file_text_open_read(n); g = dro_file_text_open_write(n);', 2)
+        src = ('ossafe_ini_open("a"); my_file_exists("a"); ini_open_from_string(d); o.file_copy(1, 2); '
+               's = "ini_open(x)"; // file_delete(x)')
+        self.check(src, src, 0)
+
     def test_player_amount_only(self):
         self.check('readval = ini_read_real("PLAYER_AMOUNT", "1", -1);',
                    'readval = dro_ini_player_amount("PLAYER_AMOUNT", "1", -1);', 1)
         self.check('readval = ini_read_real("SHARE_INV", "1", -1);',
                    'readval = ini_read_real("SHARE_INV", "1", -1);', 0)
+
+    def test_keys_by_slot(self):
+        # the key table's slot goes on, not the key: two players may have the same key
+        self.check("if (sunkus_kb_check(global.input_k[i]) || other)",
+                   "if ((!global.kbdBlocked && dro_slot_check(i)) || other)", 1)
+        self.check("sunkus_kb_check_pressed(global.input_k[j + 200])",
+                   "(!global.kbdBlocked && dro_slot_pressed(j + 200))", 1)
+        self.check("if (keyboard_check_pressed(global.input_k[800]))", "if (dro_slot_pressed(800))", 1)
+        self.check("keyboard_check( global.input_k[ 4 ] )", "dro_slot_check( 4 )", 1)
+        # no slot: a key code, another table, the table itself
+        self.check("keyboard_check(k); keyboard_check(other_k[i])", "dro_kb_check(k); dro_kb_check(other_k[i])", 2)
+        for src in ("if (global.input_k[i] == new_key)", "sunkus_kb_check(vk_escape)",
+                    's = "sunkus_kb_check(global.input_k[i])"; // sunkus_kb_check(global.input_k[i])'):
+            self.check(src, src, 0)
+
+    def test_key_settings_do_not_see_the_real_keyboard(self):
+        self.check('if (string(keyboard_key) == "91")', 'if (string(dro_keyboard_key()) == "91")', 1)
+        self.check("keyboard_key = 3; keyboard_lastkey = -1;", "keyboard_key = 3; keyboard_lastkey = -1;", 0)
 
     def test_word_boundaries(self):
         # names that only contain a rewritten name must stay as they are
@@ -154,7 +182,7 @@ class RewriteRules(unittest.TestCase):
         src = ("if (keyboard_check_pressed(vk_up) || mouse_check_button(mb_left)) { randomize(); audio_play_sound(a, 1, 0); }\n"
                'x = mouse_x + mouse_y; t = current_time + delta_time; n = ini_read_real("PLAYER_AMOUNT", "1", -1);\n'
                'video_open(f); scr_script_delayed(video_resume, 90); e = ds_map_find_value(async_load, "type"); '
-               "v = scr_get_video_ini_value();")
+               "v = scr_get_video_ini_value(); k = sunkus_kb_check(global.input_k[i]) || keyboard_check(global.input_k[1]);")
         once, _ = dp.rewrite(src)
         twice, n = dp.rewrite(once)
         self.assertEqual(once, twice)
@@ -186,6 +214,50 @@ def heart_texts(**over):
     return {k: v for k, v in t.items() if v is not None}
 
 
+class SessionFiles(unittest.TestCase):
+    """No code may reach a save file without the module, or a client would write to its own saves."""
+
+    def rewritten(self, **entries):
+        return {name: dp.rewrite(code)[0] for name, code in entries.items()}
+
+    def stops(self, naming, **entries):
+        with self.assertRaises(SystemExit) as e:
+            dp.file_check(self.rewritten(**entries))
+        self.assertIn(naming, str(e.exception))
+
+    def test_rewritten_calls_pass(self):
+        note = dp.file_check(self.rewritten(a='if (file_exists(n)) ini_open(n);', b="x = 1;",
+                                            c='s = "file_rename"; // ini_open'))
+        self.assertEqual(note, "2 file calls in 1 entries")
+
+    def test_a_function_handed_over_without_a_call_stops(self):
+        self.stops("a: file_delete", a="scr_script_delayed(file_delete, 90);")
+
+    def test_another_way_to_a_file_stops(self):
+        for code in ('file_rename("a", "b");', 'f = file_text_open_append("a");', 'buffer_save(b, "a");',
+                     'b = buffer_load("a");', 'game_save("a");', 'ds_map_secure_save(m, "a");', 'f = file_bin_open("a", 1);'):
+            with self.subTest(code):
+                self.stops("new_entry: ", new_entry=code)
+
+    def test_known_entries_pass(self):
+        for name in dp.OTHER_FILE_OK:
+            dp.file_check(self.rewritten(**{name: 'buffer_load(f);'}))
+        self.stops("ini_open", gml_GlobalScript_scr_84_load_map_json="x = ini_open;")
+
+    def test_pictures_pass(self):
+        dp.file_check(self.rewritten(a='screen_save("a.png"); surface_save(s, f); sprite_save_strip(s, f);'))
+
+    def test_chapter_number(self):
+        def number(code):
+            gen, n = dp.chapter_gml({dp.CHAPTER_ENTRY: code})
+            self.assertIn("return " + n + ";", gen)
+            return n
+        self.assertEqual(number("function f()\n{\n    global.chapter = 5;\n}"), "5")
+        self.assertEqual(number("x = 1;"), "0")
+        self.assertEqual(number("global.chapter = 4; global.chapter = 5;"), "0")
+        self.assertEqual(dp.chapter_gml({})[1], "0")
+
+
 class ExportCheck(unittest.TestCase):
     def test_all_entries(self):
         self.assertEqual(dp.export_check("noise\nEXPORT_OK 12345 entries, failed 0\n"), 12345)
@@ -199,6 +271,41 @@ class ExportCheck(unittest.TestCase):
     def test_no_report_stops(self):
         with self.assertRaises(SystemExit):
             dp.export_check("something else\n")
+
+
+class PlayerAmount(unittest.TestCase):
+    """The mod's start value for the player count, which a PC without its settings file keeps."""
+
+    # made up, in the shape of the mod's code
+    START = """function scr_gamestart()
+{
+    global.gold = 0;
+    global.playeramount = 3;
+    if (ossafe_file_exists("keyconfig_mod.ini"))
+    {
+        n = ini_read_real("PLAYER_AMOUNT", "1", -1);
+        if (n != -1)
+            global.playeramount = n;
+    }
+}
+"""
+
+    def test_start_value(self):
+        other = "global.playeramount = 2;"
+        texts = {dp.GAMESTART: dp.rewrite(self.START)[0], "gml_Object_obj_mainchara_Step_0": other}
+        self.assertEqual(dp.player_amount_hook(texts), "the mod's start value")
+        self.assertIn("global.playeramount = dro_player_amount(3);", texts[dp.GAMESTART])
+        self.assertIn('dro_ini_player_amount("PLAYER_AMOUNT"', texts[dp.GAMESTART])
+        self.assertIn("global.playeramount = n;", texts[dp.GAMESTART])
+        # F1-F3 set the count on purpose; they travel as input
+        self.assertEqual(texts["gml_Object_obj_mainchara_Step_0"], other)
+
+    def test_other_code_stays(self):
+        for src in ("global.gold = 0;", self.START + "global.playeramount = 1;"):
+            texts = {dp.GAMESTART: src}
+            self.assertTrue(dp.player_amount_hook(texts).startswith("skipped"))
+            self.assertEqual(texts[dp.GAMESTART], src)
+        self.assertTrue(dp.player_amount_hook({}).startswith("skipped"))
 
 
 class HeartHooks(unittest.TestCase):
@@ -304,6 +411,102 @@ class ImmortalHooks(unittest.TestCase):
     def test_off_module_defines_the_function(self):
         self.assertIn("function dro_immortal_hooked()", dp.IMMORTAL_OFF)
         self.assertIn("return false;", dp.IMMORTAL_OFF)
+
+
+# A made-up FIGHT bar in the shape of the game's (no game code): bolts that move, a check for a missed one, and a
+# script per button that looks for a bolt near the target.
+BAR = """for (i = 0; i < bolttotal; i += 1)
+{
+    if ((boltframe[i] - boltx) < -5)
+        boltalive[i] = 0;
+    draw_sprite(spr_bolt, 0, x + (boltframe[i] * 8) - (boltx * 8), y);
+}
+if (global.playeramount > 2)
+{
+    if (button1_p() && global.char[0] != 0)
+        scr_boltcheck(0);
+    if (button1_p(2) && global.char[2] != 0)
+        scr_boltcheck(2);
+}
+else if (button1_p( 1 ))
+    scr_boltcheck_onebutton(1);
+if (button2_p())
+    scr_boltcheck(1);
+boltx += 1;
+"""
+CHECK = """function %s(arg0 = -1)
+{
+    close = boltframe[i] - boltx;
+    spark = instance_create((boltframe[i] * 8) - (boltx * 8), y, obj_spark);
+}
+"""
+
+
+def fight_texts(**over):
+    t = {"gml_GlobalScript_" + n: CHECK % n for n in dp.FIGHT_CHECKS}
+    t[dp.FIGHT_DRAW] = BAR
+    t["gml_Object_obj_other_Step_0"] = "if (button1_p())\n    boltx = 3;\n"
+    t.update(over)
+    return {k: v for k, v in t.items() if v is not None}
+
+
+class FightHooks(unittest.TestCase):
+    def test_applied(self):
+        t = fight_texts()
+        self.assertEqual(dp.fight_hooks(t), "4 button checks, a press counts where its player saw the bolt")
+        draw = t[dp.FIGHT_DRAW]
+        # whose press it is: button1_p(k) belongs to player k + 1, the other buttons to player 1
+        for old, new in (("button1_p()", "dronline_pressed(1, button1_p())"), ("button1_p(2)", "dronline_pressed(3, button1_p(2))"),
+                         ("button1_p( 1 )", "dronline_pressed(2, button1_p( 1 ))"), ("button2_p()", "dronline_pressed(1, button2_p())")):
+            self.assertIn("if (" + new, draw)
+            self.assertNotIn("if (" + old, draw)
+        # a bolt is missed only when the oldest input can no longer hit it; it is still drawn where it is
+        self.assertIn("if ((boltframe[i] - (boltx - dronline_press_late())) < -5)", draw)
+        self.assertIn("x + (boltframe[i] * 8) - (boltx * 8)", draw)
+        self.assertIn("\nboltx += 1;\n", draw)
+        for n in dp.FIGHT_CHECKS:
+            self.assertEqual(t["gml_GlobalScript_" + n], (CHECK % n).replace("boltx", "(boltx - dronline_press_age())"), n)
+        self.assertEqual(t["gml_Object_obj_other_Step_0"], fight_texts()["gml_Object_obj_other_Step_0"])
+
+    def test_braces(self):
+        code = "if (button1_p(1) && (global.char[1] != 0))\n{\n    scr_boltcheck(1);\n}\n"
+        t = fight_texts(**{dp.FIGHT_DRAW: BAR + code})
+        self.assertEqual(dp.fight_hooks(t), "5 button checks, a press counts where its player saw the bolt")
+
+    def assert_off(self, **over):
+        t = fight_texts(**over)
+        before = copy.deepcopy(t)
+        self.assertTrue(dp.fight_hooks(t).startswith("off, "))
+        self.assertEqual(t, before, "hooks must change nothing when they are off")
+
+    def test_all_or_nothing(self):
+        self.assert_off(**{dp.FIGHT_DRAW: None})
+        self.assert_off(gml_GlobalScript_scr_boltcheck=None)
+        # no check for a missed bolt, or two: a late press would find its bolt gone
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("< -5", "< 0")})
+        self.assert_off(**{dp.FIGHT_DRAW: BAR + "if ((boltframe[i] - boltx) < -5)\n    x = 1;\n"})
+        # a button of an unknown player, or none
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button1_p(2)", "button1_p(3)")})
+        self.assert_off(**{dp.FIGHT_DRAW: BAR.replace("button", "key")})
+        # one check among the known ones that gives its player in another way, or is no plain call
+        for check in ("button1_p(1 + 1)", "button1_p(k)", "button1_p(scr_who(1))", "button2_p(1, 0)", "button4_p()",
+                      "script_execute(button1_p, 1)"):
+            with self.subTest(check):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + "if (" + check + ")\n    scr_boltcheck(1);\n"})
+        # a look for a bolt whose press comes from somewhere else, or that is not right under its button check
+        for code in ("if (input_pressed(4))\n    scr_boltcheck(1);\n", "scr_boltcheck(1);\n",
+                     "var a = button1_p();\nvar b = button1_p(2);\nif (a)\n    scr_boltcheck(0);\nif (b)\n    scr_boltcheck(2);\n",
+                     "if (button1_p())\n    x = 1;\nscr_boltcheck(1);\n",
+                     "if (button1_p())\n    x = 1;\nelse\n    scr_boltcheck(1);\n"):
+            with self.subTest(code):
+                self.assert_off(**{dp.FIGHT_DRAW: BAR + code})
+        # a script that moves the bolts itself, or does not look at them
+        self.assert_off(gml_GlobalScript_scr_boltcheck=CHECK % "scr_boltcheck" + "boltx += 1;\n")
+        self.assert_off(gml_GlobalScript_scr_boltcheck="function scr_boltcheck()\n{\n}\n")
+        # another caller would be judged by the last press of somebody else
+        self.assert_off(gml_Object_obj_other_Step_0="scr_boltcheck(1);\n")
+
+
 # Made-up draw code in the shape of the SOUL draws (no game code): what the other_souls rewrite must do.
 SOUL_DRAW = """if (color == 2)
 {

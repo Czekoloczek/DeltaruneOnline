@@ -30,6 +30,18 @@ REPO = os.path.dirname(HERE)
 MODULE = os.path.join(REPO, "gml", "scr_dronline.gml")
 MODULE_NAME = "gml_GlobalScript_scr_dronline"
 
+# A key that the game looks up by its slot in the key table (global.input_k) -> the action bits of the slot's player,
+# without the key in between: two players can have the same key, and a machine can have other keys. These rules run
+# before the plain keyboard rules below. sunkus_kb_check is the game's wrapper: keyboard_check unless blocked.
+_SLOT = r"\(\s*global\.input_k\[([^\[\]]+)\]\s*\)"
+SLOT_RULES = [
+    (r"\bsunkus_kb_check" + _SLOT, r"(!global.kbdBlocked && dro_slot_check(\1))"),
+    (r"\bsunkus_kb_check_pressed" + _SLOT, r"(!global.kbdBlocked && dro_slot_pressed(\1))"),
+    (r"\bkeyboard_check" + _SLOT, r"dro_slot_check(\1)"),
+    (r"\bkeyboard_check_pressed" + _SLOT, r"dro_slot_pressed(\1)"),
+]
+SLOT_RULES = [(re.compile(a), b) for a, b in SLOT_RULES]
+
 # Built-in input reads -> virtual layer. Order matters only for readability: each pattern ends in "(".
 RULES = [
     (r"\bkeyboard_check_pressed\(", "dro_kb_pressed("),
@@ -73,6 +85,13 @@ RULES = [
     (r"\bgame_restart\(\s*\)", "dro_game_restart()"),
     # Local Multiplayer player count: online it comes from the session, not the local keyconfig_mod.ini
     (r"\bini_read_real\(\s*\"PLAYER_AMOUNT\"", "dro_ini_player_amount(\"PLAYER_AMOUNT\""),
+    # the game's own files: a client plays on a copy of its saves ("session files" in scr_dronline.gml)
+    (r"\bini_open\(", "dro_ini_open("),
+    (r"\bfile_exists\(", "dro_file_exists("),
+    (r"\bfile_delete\(", "dro_file_delete("),
+    (r"\bfile_copy\(", "dro_file_copy("),
+    (r"\bfile_text_open_read\(", "dro_file_text_open_read("),
+    (r"\bfile_text_open_write\(", "dro_file_text_open_write("),
     # audio state that game logic reads -> virtual audio clock
     (r"\baudio_play_sound_on\(", "dro_audio_play_sound_on("),
     (r"\baudio_play_sound\(", "dro_audio_play_sound("),
@@ -85,6 +104,7 @@ RULES = [
     (r"\baudio_resume_sound\(", "dro_audio_resume("),
     (r"\baudio_stop_sound\(", "dro_audio_stop("),
     (r"\baudio_stop_all\(\s*\)", "dro_audio_stop_all()"),
+    (r"\baudio_destroy_stream\(", "dro_audio_destroy_stream("),
     (r"\baudio_pause_all\(\s*\)", "dro_audio_pause_all()"),
     (r"\baudio_resume_all\(\s*\)", "dro_audio_resume_all()"),
     (r"\baudio_sound_length\(", "dro_audio_length("),
@@ -107,7 +127,8 @@ REF_RULES = [(re.compile(r"\bvideo_resume\b(?!\s*\()"), "dro_video_resume")]
 
 # Built-in read-only variables rewritten outside strings, comments, field access and assignments: online,
 # mouse_x/mouse_y give the same off-screen cursor on every PC, and current_time (ms) and delta_time (us) use the
-# lockstep frame clock (docs/DESIGN.md, "System clock").
+# lockstep frame clock (docs/DESIGN.md, "System clock"). keyboard_key is the key held on this PC (the key settings
+# look for the Windows key in it): online there is none.
 # The assignment check skips whitespace and comments: `mouse_x /* note */ = 0` stays as it is. Inside that check
 # a comment must match as a whole (a block comment ends at its first */, a line comment at the end of its line),
 # or the lookahead could stop inside one comment or run on into the next and find an `=` that is not code.
@@ -117,6 +138,7 @@ VAR_RULES = {
     "mouse_y": "dro_mouse_y()",
     "current_time": "dro_current_time()",
     "delta_time": "dro_delta_time()",
+    "keyboard_key": "dro_keyboard_key()",
 }
 VAR_TOKEN_RX = re.compile(
     r'@"[^"]*"|@\'[^\']*\'|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|(?<![.\w])(' + "|".join(VAR_RULES) + r')\b'
@@ -218,6 +240,23 @@ def _function_start(name):
     return re.compile(r"\bfunction\s+" + name + r"\s*\((?:[^()]|\([^()]*\))*\)[ \t]*(?://[^\n]*)?\s*\{")
 
 
+GAMESTART = "gml_GlobalScript_scr_gamestart"   # start values of a game, among them the mod's player count
+
+
+def player_amount_hook(texts):
+    """The mod's start values set the player count to 3 before it reads its settings file, and a PC without that file
+    keeps them. Online the count is the session's on every machine. scr_gamestart runs at the start, when a save is
+    loaded and after a restart, so its default is what has to change."""
+    src = texts.get(GAMESTART)
+    if src is None:
+        return "skipped (no scr_gamestart)"
+    new, n = re.subn(r"\bglobal\.playeramount\s*=\s*(\d+)\s*;", r"global.playeramount = dro_player_amount(\1);", src)
+    if n != 1:
+        return f"skipped ({n} start values in scr_gamestart instead of 1): without keyconfig_mod.ini the count is the mod's"
+    texts[GAMESTART] = new
+    return "the mod's start value"
+
+
 def immortal_hooks(texts):
     """Puts the immortal SOUL guards into the damage scripts and scr_gameover in `texts` (name -> code) and returns
     GML to append to the module. Everything or nothing: if a script is missing or looks different, nothing changes."""
@@ -239,6 +278,61 @@ def immortal_hooks(texts):
            + ", ".join(sorted(e[len("gml_GlobalScript_"):] for e in guards)) + " ----\n"
            "function dro_immortal_hooked()\n{\n    return true;\n}\n")
     return gen, f"guards in {len(guards) - 1} damage scripts and scr_gameover"
+
+
+# FIGHT bar (issue #14, see "FIGHT bar" in scr_dronline.gml): a press counts where its player saw the bolt. The bar's
+# Draw moves the bolts, checks the players' buttons and calls one of two scripts that look for a bolt near the target.
+# The hooks tell the scripts whose press it is, and let them judge it with the bar's position from that player's view.
+FIGHT_DRAW = "gml_Object_obj_attackpress_Draw_0"
+FIGHT_CHECKS = ("scr_boltcheck", "scr_boltcheck_onebutton")
+FIGHT_BUTTON_RX = re.compile(r"\bbutton([123])_p\(\s*(\d*)\s*\)")
+FIGHT_ANY_BUTTON_RX = re.compile(r"\bbutton\d*_p\b")
+FIGHT_MISS_RX = re.compile(r"\(\s*boltframe\[i\]\s*-\s*boltx\s*\)(?=\s*<\s*-\s*\d)")
+BOLTX_RX = re.compile(r"(?<![.\w])boltx\b")
+BOLTX_WRITE_RX = re.compile(r"(?<![.\w])boltx\s*(?:[-+*/]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*boltx\b")
+
+
+def _under_pressed(draw, pos):
+    """Is the call at `pos` the first thing under an `if` whose condition has a marked button check?"""
+    start = max((m.end() for m in re.finditer(r"\bif\s*(?=\()", draw[:pos])), default=-1)
+    end = _close(draw, start) if start >= 0 else -1
+    return 0 <= end < pos and "dronline_pressed(" in draw[start:end] and draw[end + 1:pos].strip() in ("", "{")
+
+
+def fight_hooks(texts):
+    """Rewrites the FIGHT bar's entries in `texts` (name -> code) and returns a note. Everything or nothing: a press
+    judged in the player's view needs the bolts to stay hittable as long, and the other way round."""
+    checks = ["gml_GlobalScript_" + n for n in FIGHT_CHECKS]
+    if FIGHT_DRAW not in texts or any(n not in texts for n in checks):
+        return "off, the entries of the bar are missing"
+    draw = texts[FIGHT_DRAW]
+    call_rx = re.compile(r"\b(?:" + "|".join(FIGHT_CHECKS) + r")\s*\(")
+    others = sorted(n for n, t in texts.items() if n != FIGHT_DRAW and n not in checks and call_rx.search(t))
+    if others:
+        return "off, the bolt check is also called from " + ", ".join(others)
+    if not call_rx.search(draw):
+        return "off, the bar's Draw does not call the bolt check"
+    if len(FIGHT_MISS_RX.findall(draw)) != 1:
+        return "off, no single check for a missed bolt in the bar's Draw"
+    for n in checks:
+        if not BOLTX_RX.search(texts[n]) or BOLTX_WRITE_RX.search(texts[n]):
+            return "off, unexpected " + n
+    # button1_p(0..2) is player 1..3 (without an argument player 1); button2_p() and button3_p() are player 1's too.
+    # A press found in another way (button1_p(k + 1), or a variable) would be judged without its age, so each check has
+    # to be one of these calls, and each look for a bolt has to come right under an `if` with one.
+    found = len(FIGHT_ANY_BUTTON_RX.findall(draw))
+    draw, buttons = FIGHT_BUTTON_RX.subn(lambda m: f"dronline_pressed({int(m.group(2) or 0) + 1}, {m.group(0)})", draw)
+    if not buttons or buttons != found or re.search(r"\bdronline_pressed\((?![123],)", draw):
+        return "off, unexpected button checks in the bar's Draw"
+    if not all(_under_pressed(draw, m.start()) for m in call_rx.finditer(draw)):
+        return "off, a bolt check in the bar's Draw is not right under a button check"
+    draw = FIGHT_MISS_RX.sub("(boltframe[i] - (boltx - dronline_press_late()))", draw)
+    texts[FIGHT_DRAW] = draw
+    for n in checks:
+        texts[n] = BOLTX_RX.sub("(boltx - dronline_press_age())", texts[n])
+    return f"{buttons} button checks, a press counts where its player saw the bolt"
+
+
 # Other players' SOULs drawn faint (other_souls in dronline.ini, see "other players' SOULs" in scr_dronline.gml).
 # Drawing only: the alpha argument of every call that draws a SOUL is multiplied by a factor that is 1 offline, in
 # solo and for the local player's own heart. No statement is added, removed or reordered, so the game state stays
@@ -460,6 +554,54 @@ def export_check(out):
     return int(m.group(1))
 
 
+# Session files ("session files" in scr_dronline.gml): a client's game must never open its own save files. RULES sends
+# the six functions the game uses through the module; what gets past that stops the build, because a game or mod update
+# that brings another way to a file would otherwise write to the player's own saves without a word.
+FILE_FUNCS = ("ini_open", "file_exists", "file_delete", "file_copy", "file_text_open_read", "file_text_open_write")
+OTHER_FILE_RX = re.compile(r"\b(?:file_rename|file_text_open_append|file_bin_open|file_find_first|file_attributes|"
+                           r"directory_create|directory_destroy|(?:buffer|game)_(?:save|load)\w*|"
+                           r"ds_map_secure_(?:save|load)\w*)\b")
+# Entries that may use those: they never reach a save file on a PC. (Functions that only write a picture are not in the
+# list above; chapters 3 and 4 use them outside debug mode.)
+OTHER_FILE_OK = {
+    "gml_GlobalScript_ossafe_savedata_load": "deltarune.sav, only on consoles",
+    "gml_GlobalScript_ossafe_savedata_load_old_check": "deltarune_ch1.sav, only on consoles (chapters 1 and 2)",
+    "gml_GlobalScript_ossafe_savedata_save": "deltarune.sav, only on consoles",
+    "gml_GlobalScript_scr_84_load_map_json": "reads a language file next to data.win",
+}
+CHAPTER_ENTRY = "gml_GlobalScript_scr_gamestart"
+CHAPTER_RX = re.compile(r"\bglobal\.chapter\s*=\s*(\d+)\s*;")
+
+
+def file_check(texts):
+    """Stops when rewritten code (name -> code) can still reach a file without the module. Returns a note."""
+    bad = []
+    calls = entries = 0
+    left = re.compile(r"\b(?:" + "|".join(FILE_FUNCS) + r")\b")
+    done = re.compile(r"\bdro_(?:" + "|".join(FILE_FUNCS) + r")\(")
+    for name, text in sorted(texts.items()):
+        code = SKIP_RX.sub(lambda m: " " * len(m.group(0)), text)
+        n = len(done.findall(code))
+        calls += n
+        entries += n > 0
+        found = set(left.findall(code))
+        if name not in OTHER_FILE_OK:
+            found |= set(OTHER_FILE_RX.findall(code))
+        bad += [f"{name}: {f}" for f in sorted(found)]
+    if bad:
+        raise SystemExit("game code that opens files past the session files (see FILE_FUNCS in dronline_patch.py); "
+                         "a client could write to its own saves:\n  " + "\n  ".join(bad))
+    return f"{calls} file calls in {entries} entries"
+
+
+def chapter_gml(texts):
+    """GML with the number of this chapter: the module needs it before the game sets global.chapter. 0 = not found."""
+    found = set(CHAPTER_RX.findall(texts.get(CHAPTER_ENTRY, "")))
+    number = found.pop() if len(found) == 1 else "0"
+    return ("\n// ---- generated by the patcher: the chapter of this data.win ----\n"
+            "function dro_chapter()\n{\n    return " + number + ";\n}\n"), number
+
+
 SKIP_RX = re.compile(r'@"[^"]*"|@\'[^\']*\'|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 
 
@@ -501,14 +643,14 @@ def _rewrite_rule(rx, repl, text):
         if _preceded_by_dot(text, pos, comment_spans, comment_ends):
             return m.group(0)
         count += 1
-        return repl
+        return m.expand(repl)
 
     return rx.sub(_sub, text), count
 
 
 def rewrite(text):
     total = 0
-    for rx, repl in RULES + REF_RULES:
+    for rx, repl in SLOT_RULES + RULES + REF_RULES:
         text, n = _rewrite_rule(rx, repl, text)
         total += n
 
@@ -595,18 +737,25 @@ def patch(a, work):
     heart_gml, heart_note = heart_hooks(texts)
     camera_hooks(texts, parents)
     immortal_gml, immortal_note = immortal_hooks(texts)
+    fight_note = fight_hooks(texts)
     soul_note = soul_alpha(texts)
+    amount_note = player_amount_hook(texts)
     for name, new in texts.items():
         if new != srcs.get(name):
             open(os.path.join(imp_dir, name + ".gml"), "w", encoding="utf-8").write(new)
             files += 1
+    file_note = file_check(texts)
+    number_gml, number = chapter_gml(texts)
     end_src = open(os.path.join(code_dir, HOOK_END + ".gml"), encoding="utf-8").read() if HOOK_END in names else ""
     open(os.path.join(imp_dir, HOOK_END + ".gml"), "w", encoding="utf-8").write("dronline_shutdown();\n" + rewrite(end_src)[0])
-    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml + cam_gml
+    module = open(MODULE, encoding="utf-8").read().rstrip("\n") + "\n" + heart_gml + immortal_gml + cam_gml + number_gml
     open(os.path.join(imp_dir, MODULE_NAME + ".gml"), "w", encoding="utf-8").write(module)
     print(f"    {calls} calls in {files} code entries, + obj_time hooks, + {MODULE_NAME}")
+    print(f"    player count from the session: {amount_note}")
     print(f"    own SOUL hooks: {heart_note}")
+    print(f"    session files: {file_note}, chapter {number}")
     print(f"    immortal SOUL hooks: {immortal_note}")
+    print(f"    FIGHT bar hooks: {fight_note}")
     print(f"    other players' SOULs drawn faint: {soul_note}")
     print(f"    own camera: {cam_note}")
 
@@ -635,6 +784,8 @@ def main():
     a = ap.parse_args()
     if not os.path.isfile(a.dll):
         raise SystemExit("drnet.dll not found: build it with native/build.sh or pass --dll")
+    # UndertaleModTool only finds out that the folder is missing after all the work is done
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 
     work = a.work or tempfile.mkdtemp(prefix="dronline_")
     try:

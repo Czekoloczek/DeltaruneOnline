@@ -7,7 +7,8 @@ tools/agent_client.py and through plain sockets.
 
   solo    one game: state, input and its exact effect, ids, every kind of refused command, the limits, clear,
           a second connection, input that ends with its connection, a browser's HTTP request, the command line,
-          the port closed and opened again as at a chapter change, tools/deepseek_player.py with its fake model
+          the port closed and opened again as at a chapter change, tools/deepseek_player.py with its fake model;
+          and a second game with the worst timing for an agent that connects again right after closing
   long    a game whose state is 300 KB: long replies arrive whole, and an agent that stops reading is dropped
   online  host and client in lockstep, an agent on each: "done" comes only when the delayed input was applied,
           and both sides see the same; once with a fixed delay, once with an automatic delay that grows and
@@ -20,6 +21,7 @@ builds the real state is not part of this: it needs the game. Used by tools/veri
 """
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -68,14 +70,14 @@ def runner():
 class Game:
     """test_agent.exe, under Wine or natively."""
 
-    def __init__(self, tmp, mode, port, fps=100, pad=0, delay=-1, lag=0, wave=0):
+    def __init__(self, tmp, mode, port, fps=100, pad=0, delay=-1, lag=0, wave=0, late=0):
         stage = os.path.join(tmp, "bin")
         cmd, env = runner()
         cmd = cmd + [os.path.join(stage, "test_agent.exe")]
         self.name = "%s game" % mode
         self.log = os.path.join(tmp, "%s-%d.txt" % (mode, port))
         self.out = open(self.log, "wb")
-        self.proc = subprocess.Popen(cmd + [mode, str(port), str(fps), str(pad), str(delay), str(lag), str(wave)],
+        self.proc = subprocess.Popen(cmd + [mode, str(port), str(fps), str(pad), str(delay), str(lag), str(wave), str(late)],
                                      cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT)
         games.append(self)
 
@@ -152,6 +154,21 @@ class Raw:
         self.sock.close()
 
 
+def raw_when_free(port):
+    """A plain connection, once the game has noticed that the last agent is gone. On a busy machine that takes a while,
+    and until then the game answers 'another agent is connected'."""
+    end = time.monotonic() + 20
+    while True:
+        r = Raw(port)
+        r.send({"cmd": "state"})
+        reply = r.read()
+        if isinstance(reply, dict) and reply.get("type") == "state":
+            return r
+        r.close()
+        check(time.monotonic() < end, "the game still refuses a new agent", reply)
+        time.sleep(0.1)
+
+
 def pos(state, player=1):
     return [p for p in state["players_pos"] if p["player"] == player][0]
 
@@ -185,7 +202,7 @@ def test_basics(port, game):
 
 
 def test_ids_and_order(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     for text in ("a", "", "quote \" backslash \\ slash / tab \t", "zażółć \u2028 \U0001F600", "x" * 40):
         check(r.ask({"cmd": "state", "id": text}, "state")["id"] == text, "a string id comes back unchanged", text)
     for raw, want in ((b"7", 7), (b"-1.5e3", -1500.0), (b"0", 0), (b"null", None), (b"12345678901234567890", 12345678901234567890)):
@@ -218,7 +235,7 @@ def test_ids_and_order(port):
 
 
 def test_refused(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(r.state())
     one = b'{"cmd":"input","id":5,"steps":[%s]}'
     many = b",".join([b'{"buttons":[],"frames":1}'] * 61)
@@ -282,7 +299,7 @@ def test_refused(port):
 
 
 def test_limits_and_clear(port):
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(r.state())
     r.send(*[{"cmd": "input", "id": i, "steps": [hold(3600, "right")] * 60} for i in range(11)])
     replies = [r.read() for _ in range(11)]
@@ -310,7 +327,7 @@ def test_limits_and_clear(port):
 
 
 def test_connections(port):
-    first = Raw(port)
+    first = raw_when_free(port)
     at = pos(first.state())
     # a second connection is told why and closed; the first one goes on
     second = Raw(port)
@@ -326,7 +343,7 @@ def test_connections(port):
     check(first.ask({"cmd": "input", "id": "old", "steps": [hold(3600, "right")]}, "queued")["frames"] == 3600, "queued")
     time.sleep(0.2)
     first.close()
-    r = Raw(port)
+    r = raw_when_free(port)
     reply = r.read(1)
     check(reply == "silent", "the next agent is welcome as soon as the last one is gone", reply)
     end = pos(still(r))
@@ -346,7 +363,7 @@ def test_connections(port):
         check(isinstance(reply, dict) and reply.get("type") == "error", "an HTTP request gets one error", reply)
         check(web.read() is None, "and the connection is closed", request[:20])
         web.close()
-    r = Raw(port)
+    r = raw_when_free(port)
     check(pos(still(r)) == end, "nothing of the HTTP requests was played")
     r.close()
     print("  ok: second connection refused, input ends with its connection, HTTP requests are shut out")
@@ -372,7 +389,7 @@ def test_command_line(port):
 def test_chapter_change(port, game):
     # Before a chapter change the game closes the port, and the next game process opens it again. The stand-in game
     # does both itself. The agent still holds its old connection meanwhile: that must not keep the port busy.
-    old = Raw(port)
+    old = raw_when_free(port)
     at = pos(old.state())
     check(old.state()["restarts"] == 0, "no restart yet")
     old.send({"cmd": "input", "steps": [hold(1, "down", "right", "up", "left")]})
@@ -395,7 +412,7 @@ def test_player(port, tmp):
     with open(answers, "w") as f:
         f.write('10 right\n{"why": "press twice", "do": "tap confirm 2 3", "done": false}\n')
     log = os.path.join(tmp, "player.jsonl")
-    r = Raw(port)
+    r = raw_when_free(port)
     at = pos(still(r))
     r.close()
     env = dict(os.environ)
@@ -409,14 +426,14 @@ def test_player(port, tmp):
     turns = [r for r in records if r["event"] == "turn"]
     check([t.get("do") for t in turns] == ["10 right", "tap confirm 2 3", ""], "the turns of the fake model", turns)
     check(turns[0]["result"] == "moved (+10,+0)", "the player sees what its input did", turns[0])
-    r = Raw(port)
+    r = raw_when_free(port)
     check(pos(still(r)) == dict(at, x=at["x"] + 10, confirm=at["confirm"] + 2), "the player's input was played", at)
     r.close()
     print("  ok: tools/deepseek_player.py plays its fake model's answers")
 
 
 def quit_game(port, game):
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send({"cmd": "input", "steps": [hold(1, *ALL)]})
     game.wait_exit()
     r.close()
@@ -438,6 +455,42 @@ def solo(tmp):
     quit_game(port, game)
 
 
+def reconnect(tmp):
+    # The game's side of the sockets gets the worst timing on purpose (late_select and slow_close in test_agent.c).
+    port = free_port()
+    game = Game(tmp, "solo", port, fps=200, late=1)
+    connect(game, port).close()
+    late = [0] * 4                                      # reconnects of each kind that really had the worst timing
+    r = Raw(port)
+    seen = r.state()["late_rounds"]
+    for i in range(12):
+        kind = i % 4                                    # 0: closed with nothing on the way
+        if kind in (1, 2):
+            r.send({"cmd": "state"})                    # 1: closed with a command the game has not read yet
+        if kind == 2:                                   # 2: closed with a reply nobody read, which sends a reset
+            check(select.select([r.sock], [], [], 10)[0], "the game did not answer, so no reply was left unread", game.output())
+        if kind == 3:                                   # 3: closed with more than the game reads in one round
+            r.sock.sendall(b"\n" * 1000000)
+        r.close()
+        r = Raw(port)       # refused with "another agent is connected" if the game missed the last close
+        now = r.state()["late_rounds"]
+        late[kind] += now > seen
+        seen = now
+    r.close()
+    check(all(late), "the worst timing was missing for one kind of close, so this tested nothing", late)
+    first, second = Raw(port), Raw(port)
+    first.state()
+    reply = second.read()
+    check(isinstance(reply, dict) and "another agent" in reply.get("error", ""), "a second agent is still refused", reply)
+    check(second.read() is None, "and closed")
+    first.state()
+    second.close()
+    first.close()
+    print("  ok: a new connection right after the last one is welcome, a second one at the same time is not")
+    test_chapter_change(port, game)
+    quit_game(port, game)
+
+
 # ---- long replies ----
 
 def long_replies(tmp):
@@ -452,7 +505,7 @@ def long_replies(tmp):
     client.close()
 
     # 3 MB of replies asked for at once: more than the socket takes in one go, sent as the agent reads
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send(*[{"cmd": "state", "id": i} for i in range(10)])
     replies = [r.read(60) for _ in range(10)]
     check([m["id"] for m in replies] == list(range(10)) and all(len(m["state"]["pad"]) == size for m in replies),
@@ -460,7 +513,7 @@ def long_replies(tmp):
     r.close()
 
     # An agent that asks for more than it reads: the game keeps at most 4 MB of replies for it, then drops it.
-    r = Raw(port)
+    r = raw_when_free(port)
     r.send(*[{"cmd": "state"}] * 25)        # 7.5 MB
     time.sleep(1)
     got, end = 0, time.monotonic() + 60
@@ -578,7 +631,9 @@ def main(argv):
             shutil.copy2(os.path.join(BUILD, name), os.path.join(stage, name))
         with open(os.path.join(stage, "data.win"), "wb") as f:
             f.write(b"DELTARUNE_AGENT_TEST_DATA\n")
-        runs = [("solo", "one game", lambda: solo(tmp)), ("long", "long replies", lambda: long_replies(tmp)),
+        runs = [("solo", "one game", lambda: solo(tmp)),
+                ("solo", "connecting again with the worst timing", lambda: reconnect(tmp)),
+                ("long", "long replies", lambda: long_replies(tmp)),
                 ("online", "host and client, delay 3", lambda: online(tmp, 3, 0)),
                 ("online", "host and client, automatic delay, 60 ms test latency that comes and goes", lambda: online(tmp, -1, 60))]
         for key, title, run in runs:

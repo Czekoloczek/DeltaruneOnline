@@ -12,7 +12,7 @@
 //   port   = 7845                              (host/client) UDP port, the host must have it open
 //   delay  = auto                              (host/client) input delay in frames: auto = from the measured ping, so the game
 //                                              never waits; your own SOUL is still drawn without delay. A number fixes it.
-//   maxdelay = 6                               (host/client) upper limit for delay=auto
+//   maxdelay = 6                               (host/client) upper limit for delay=auto, at most 7
 //   lag    = 0                                 (testing) extra one-way latency in ms added to every packet this machine sends
 //   jitter = 0                                 (testing) random extra 0..jitter ms per packet
 //   player = 1 | 2 | 3                         local player
@@ -45,6 +45,9 @@
 //   other_souls = 0.1                          (host/client) opacity of the other players' SOULs in battle on this screen,
 //                                              so they are not mistaken for your own: 0 = hidden, 1 = as in the game.
 //                                              Drawing only, the hearts still dodge and get hit on every machine
+//   saves  = own | session                     (host) own (default): play on this PC's own saves. session: on the co-op
+//                                              copy in the folder dronline_session, as a client always does; for a
+//                                              player who was a client before and now hosts the same game
 //   immortal = 0 | 1                           (testing; any mode but off) 1: damage does not lower HP and there is
 //                                              no game over, for AI test runs. Online the host's value applies on
 //                                              every machine (sent in WELCOME); a client's own is only logged. Not
@@ -56,6 +59,8 @@
 //                                              (fully out of view for a second) is put next to Kris. Overworld only.
 //                                              Online the host's value applies on every machine (sent in WELCOME)
 // With no file (or mode=off) the game behaves exactly like the unpatched one.
+//
+// A client's game reads and writes its saves in the folder dronline_session, not its own ("session files" below).
 
 function dronline_init()
 {
@@ -87,6 +92,10 @@ function dronline_init()
     // drnet.dll follows the same rule for its log (drnet_<name>.log). See tools/local_test.bat.
     global.dro_ini = "dronline.ini";
     global.dro_role = "";
+    global.dro_save_dir = "";           // client: the folder of its session files, in the save folder (dro_save_name)
+    global.dro_saves = "own";           // host: saves=
+    global.dro_files_flags = 0;         // this machine's settings, language, seed and saves as session flags
+    global.dro_keys_differ = false;     // client: other key settings than the host's (status line)
     var role = environment_get_variable("DRONLINE_ROLE");
     if (role != "" && string_length(role) <= 16 && string_lettersdigits(role) == role && file_exists("dronline_" + role + ".ini"))
     {
@@ -101,6 +110,7 @@ function dronline_init()
         global.dro_seed = ini_read_real("online", "seed", 1234);
         global.dro_pad = ini_read_real("online", "pad", -1);
         global.dro_players = ini_read_real("online", "players", 2);
+        global.dro_saves = string_lower(ini_read_string("online", "saves", "own"));
         global.dro_host = ini_read_string("online", "host", "127.0.0.1");
         global.dro_port = ini_read_real("online", "port", 7845);
         var d = string_lower(ini_read_string("online", "delay", "auto"));
@@ -125,6 +135,8 @@ function dronline_init()
     global.dro_held = array_create(256, 0);
     global.dro_prev = array_create(256, 0);
     global.dro_supp = array_create(256, 0);
+    global.dro_slots = array_create(4, 0);      // every player's action bits in this frame and the one before (dro_slot_check)
+    global.dro_slots_prev = array_create(4, 0);
     global.dro_bits = array_create(4, 0);
     global.dro_rec = -1;
     global.dro_rec_pos = 0;
@@ -146,6 +158,11 @@ function dronline_init()
     global.dro_msg = "";
     global.dro_lagf = array_create(4, 0);
     global.dro_hit = array_create(4, 0);
+    global.dro_press_bits = 0;          // FIGHT bar (dronline_press_event): this player's buttons in the last frame
+    global.dro_press_age = array_create(4, 0);  // how many frames old each player's input is when it is applied
+    global.dro_press_by = 1;            // whose press the game is handling, and in which frame (dronline_pressed)
+    global.dro_press_at = -1;
+    global.dro_obj_press = asset_get_index("obj_attackpress");
     global.dro_vid_state = 0;           // virtual video clock (dro_video_open): 0 closed, 2 playing, 3 paused
     global.dro_vid_since = 0;           // the frame since when it plays
     global.dro_vid_played = 0;          // frames played before that (pauses do not count)
@@ -185,25 +202,38 @@ function dronline_init()
     {
         if (global.dro_mode == "host")
             global.dro_player = 1;
+        var files_why = dronline_files_begin();
+        if (files_why != "")
+        {
+            drnet_log("session files: " + files_why);
+            show_message("DeltaruneOnline: " + files_why + " Starting offline, with your own saves.");
+            global.dro_save_dir = "";
+            global.dro_mode = "off";
+            global.dro_on = false;
+            return;
+        }
         drnet_set_host(global.dro_host);
         drnet_option("maxdelay", global.dro_maxdelay);
         if (global.dro_lag > 0)
             drnet_option("lag", global.dro_lag);
         if (global.dro_jitter > 0)
             drnet_option("jitter", global.dro_jitter);
-        // session flags: the host's go to every machine in WELCOME (bit 0: immortal SOUL, bit 1: leash)
-        drnet_option("session", global.dro_immortal_ini + 2 * global.dro_leash_ini);
+        // session flags: the host's go to every machine in WELCOME (bit 0: immortal SOUL, bit 1: leash, bits 2 and
+        // 4-31: dronline_files_flags)
+        drnet_option("session", global.dro_immortal_ini + 2 * global.dro_leash_ini + global.dro_files_flags);
         if (!drnet_start(global.dro_mode == "host", global.dro_port, global.dro_players, global.dro_player, global.dro_delay))
         {
             var why = drnet_status();
             drnet_stop();
-            show_message("DeltaruneOnline: could not connect (" + global.dro_mode + "): " + why + ". Starting offline. Details in drnet.log in the save folder.");
+            show_message("DeltaruneOnline: could not connect (" + global.dro_mode + "): " + why + ". Starting offline, with your own saves. Details in drnet.log in the save folder.");
+            global.dro_save_dir = "";       // offline on its own saves: the game has not read any file yet
             global.dro_mode = "off";
             global.dro_on = false;
             return;
         }
-        // The session decides the Local Multiplayer player count, not each machine's keyconfig_mod.ini
-        // (the game read it at startup; later reads go through dro_ini_player_amount).
+        // The session decides the Local Multiplayer player count, not each machine's keyconfig_mod.ini.
+        // The mod sets it again whenever it starts or loads a game: from its own default (dro_player_amount) and
+        // from its settings file (dro_ini_player_amount).
         global.playeramount = global.dro_players;
         // Connect from the next frame on: frame 0 runs without input on every machine (so they stay identical),
         // then the game is frozen from frame 1 until everybody is there, with the waiting screen drawn every
@@ -294,6 +324,8 @@ function dronline_local_bits()
             if (array_length(global.input_g) > a && gamepad_button_check(dev, global.input_g[a]))
                 b |= (1 << dronline_action_of(a));
         }
+        if (array_length(global.input_g) > 800 && gamepad_button_check(dev, global.input_g[800]))
+            b |= 128;   // teleport to player 1: the mod's Start button
         var ax = gamepad_axis_value(dev, gp_axislh);
         var ay = gamepad_axis_value(dev, gp_axislv);
         if (ay > 0.5) b |= 1;
@@ -395,6 +427,8 @@ function dronline_apply_bits()
 {
     if (!variable_global_exists("input_k"))
         return;
+    array_copy(global.dro_slots_prev, 0, global.dro_slots, 0, 4);
+    array_copy(global.dro_slots, 0, global.dro_bits, 0, 4);
     array_copy(global.dro_prev, 0, global.dro_held, 0, 256);
     for (var i = 0; i < 256; i++)
         global.dro_held[i] = 0;
@@ -485,7 +519,9 @@ function dronline_step()
     {
         // the script and the recording count exchanged frames, so waiting for the others does not use them up
         mine = dronline_script_frame(mine);
-        drnet_set_aux(dronline_detect_hit());
+        var _press = dronline_press_event(mine);
+        var _hit = dronline_detect_hit();
+        drnet_set_aux((_hit > 0) ? _hit : _press);
         var _all = drnet_exchange(global.dro_netframe, mine);
         global.dro_netframe++;
         if (_all < 0)
@@ -500,8 +536,11 @@ function dronline_step()
                 drnet_log("network closed while changing chapter at frame " + string(global.dro_frame));
                 return false;
             }
+            var left_at = " (frame " + string(global.dro_frame) + ")";
+            if (global.dro_frame <= 10)     // a client that can't play along leaves at once (dronline_files_agree)
+                left_at = " before it began. If their game shows a message, it says why, for example that the saves differ";
             if (_all == -2)
-                show_message("DeltaruneOnline: " + why + " (frame " + string(global.dro_frame) + "). Closing the game.");
+                show_message("DeltaruneOnline: " + why + left_at + ". Closing the game.");
             else
                 show_message("DeltaruneOnline: connection lost at frame " + string(global.dro_frame) + ".");
             game_end();
@@ -513,7 +552,7 @@ function dronline_step()
             _all = floor(_all / 65536);
             global.dro_bits[p] = raw & 2047;
             global.dro_lagf[p] = (raw >> 11) & 1;
-            global.dro_hit[p] = (p <= global.dro_players) ? drnet_aux(p) : 0;
+            dronline_take_event(p, (p <= global.dro_players) ? drnet_aux(p) : 0);
         }
     }
     dronline_apply_bits();
@@ -562,6 +601,17 @@ function dronline_wait()
         var r = drnet_connect_poll(global.dro_wait_ms);
         if (r > 0)
         {
+            var differ = dronline_files_agree();
+            if (differ != "")
+            {
+                drnet_log("session files: " + differ);
+                drnet_stop();
+                global.dro_net = false;
+                global.dro_connecting = false;
+                show_message("DeltaruneOnline: " + differ);
+                game_end();
+                return true;
+            }
             instance_activate_all();
             audio_resume_all();
             return false;
@@ -658,6 +708,8 @@ function dronline_draw()
         txt += " | IMMORTAL SOUL";
     else if (global.dro_immortal_want && !dro_immortal_hooked())
         txt += " | immortal SOUL not in this build";
+    if (global.dro_keys_differ && global.dro_frame < 900)
+        txt += " | your key settings differ from the host's";
     draw_set_alpha(0.8);
     draw_set_color((global.dro_desync >= 0) ? c_red : c_white);
     draw_text(4, 4, txt);
@@ -1107,6 +1159,8 @@ function dronline_draw_waiting()
     if (global.dro_mode == "host")
     {
         line = "You are the host (player 1), waiting on UDP port " + string(global.dro_port) + ".";
+        if (global.dro_save_dir != "")
+            line += " You play on the co-op copy of the saves.";
         if (global.dro_players > 2)
         {
             var _here = drnet_lobby();
@@ -1115,7 +1169,7 @@ function dronline_draw_waiting()
     }
     else
     {
-        line = "You are player " + string(global.dro_player) + ", calling the host at " + global.dro_host + ":" + string(global.dro_port) + ".";
+        line = "You are player " + string(global.dro_player) + ", calling the host at " + global.dro_host + ":" + string(global.dro_port) + ". You play on a copy of your saves.";
     }
     draw_set_color(c_ltgray);
     var w = 600 * s;
@@ -1166,15 +1220,50 @@ function dronline_shutdown()
 }
 
 // ---- replacements for the built-in input functions ----
-// Keys that only affect this machine (hold Esc to quit, F4 fullscreen) read the real keyboard.
-function dronline_local_key(k)
+// Is the action behind a slot of the key table (global.input_k) held? Slots 0-9 are player 1's, 200-205 player 2's,
+// 300-305 player 3's, 800-803 the mod's keys, which anybody can press. Online the answer comes from the player's
+// action bits and not from the key, so players can have the same key (player 1 on WASD, which is also player 2's
+// default). 7-9 are player 1's second keys for confirm, cancel and menu; they arrive as 4-6.
+function dronline_slot(bits, s)
 {
-    return k == vk_escape || k == vk_f4;
+    if (s >= 800)
+        return s <= 803 && ((bits[1] | bits[2] | bits[3]) & (1 << (s - 793))) != 0;
+    var p = (s < 100) ? 1 : (s div 100);
+    var a = s mod 100;
+    if (p > 3 || a > ((p == 1) ? 6 : 5))
+        return false;
+    return (bits[p] & (1 << a)) != 0;
 }
 
+function dro_slot_check(s)
+{
+    if (!dronline_ready())
+        return keyboard_check(global.input_k[s]);
+    return dronline_slot(global.dro_slots, s);
+}
+
+function dro_slot_pressed(s)
+{
+    if (!dronline_ready())
+        return keyboard_check_pressed(global.input_k[s]);
+    return dronline_slot(global.dro_slots, s) && !dronline_slot(global.dro_slots_prev, s);
+}
+
+// The key held on this PC. The key settings cancel with it when it is the Windows key; online that would happen on
+// one machine only.
+function dro_keyboard_key()
+{
+    if (!dronline_ready())
+        return keyboard_key;
+    return 0;
+}
+
+// Two keys only affect this machine and read the real keyboard: holding Esc quits (the game asks with
+// keyboard_check) and F4 switches fullscreen (keyboard_check_pressed). Every other question about them gets the
+// shared answer: a newly pressed Esc also cancels in the key settings, and that would happen on one machine only.
 function dro_kb_check(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready() || k == vk_escape)
         return keyboard_check(k);
     if (k == vk_anykey)
     {
@@ -1192,7 +1281,7 @@ function dro_kb_check(k)
 
 function dro_kb_pressed(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready() || k == vk_f4)
         return keyboard_check_pressed(k);
     if (k == vk_anykey)
     {
@@ -1210,7 +1299,7 @@ function dro_kb_pressed(k)
 
 function dro_kb_released(k)
 {
-    if (!dronline_ready() || dronline_local_key(k))
+    if (!dronline_ready())
         return keyboard_check_released(k);
     if (k < 0 || k >= 256)
         return false;
@@ -1461,6 +1550,15 @@ function dro_delta_time()
     return 1000000 / 30;
 }
 
+// The mod's start value for its player count in scr_gamestart (patcher, player_amount_hook): online the session's
+// count, so a PC without keyconfig_mod.ini does not keep the mod's 3.
+function dro_player_amount(_default)
+{
+    if (variable_global_exists("dro_net") && global.dro_net)
+        return global.dro_players;
+    return _default;
+}
+
 // Replaces the mod's ini_read_real("PLAYER_AMOUNT", ...) (patcher). Online, every machine uses the session's
 // player count from dronline.ini instead of its own keyconfig_mod.ini, so new game, loading a save and the
 // config menu agree everywhere. The game has the ini open while it calls this, so no other file is touched.
@@ -1469,6 +1567,373 @@ function dro_ini_player_amount(_section, _key, _default)
     if (variable_global_exists("dro_net") && global.dro_net)
         return global.dro_players;
     return ini_read_real(_section, _key, _default);
+}
+
+// ---- session files ----
+// Every machine must start from the same saves, gameplay settings and language (docs/DESIGN.md, "Session start").
+// The host plays on its own files. A client plays on a copy in a folder of its own: the patcher sends the six file
+// functions below through dro_save_name, so while a session runs nothing the game does touches the client's own saves.
+// The copy is kept, so the next session goes on from it, and with saves=session its player can also host the co-op game.
+
+// The name the game's file is opened under. A name with a path (language files) is not one of the save files.
+function dro_save_name(_name)
+{
+    if (!variable_global_exists("dro_mode"))
+        dronline_init();
+    if (global.dro_save_dir == "" || string_pos("/", _name) > 0 || string_pos("\\", _name) > 0 || string_pos(":", _name) > 0)
+        return _name;
+    return global.dro_save_dir + _name;
+}
+
+function dro_ini_open(_name)
+{
+    ini_open(dro_save_name(_name));
+}
+
+function dro_file_exists(_name)
+{
+    return file_exists(dro_save_name(_name));
+}
+
+function dro_file_delete(_name)
+{
+    return file_delete(dro_save_name(_name));
+}
+
+function dro_file_copy(_from, _to)
+{
+    file_copy(dro_save_name(_from), dro_save_name(_to));
+}
+
+function dro_file_text_open_read(_name)
+{
+    return file_text_open_read(dro_save_name(_name));
+}
+
+function dro_file_text_open_write(_name)
+{
+    return file_text_open_write(dro_save_name(_name));
+}
+
+// Before the network starts, and before the game reads its first file: a client gets its session folder, and
+// everybody works out dro_files_flags. Returns "" or, in plain words, why this machine can't go online.
+function dronline_files_begin()
+{
+    if (global.dro_mode == "client" || global.dro_saves == "session")
+    {
+        var dir = "dronline_session" + ((global.dro_role != "") ? "_" + global.dro_role : "") + "/";
+        var why = dronline_files_seed(dir);
+        if (why != "")
+            return why;
+        global.dro_save_dir = dir;
+        drnet_log("session files: this " + global.dro_mode + " plays on its copy in " + dir);
+    }
+    global.dro_files_flags = dronline_files_flags();
+    return "";
+}
+
+// The first start makes the folder and copies this machine's own saves into it. A mark next to the folder stays until all
+// of them are there, and as long as it does, the next start goes on with the copy. The last pass finds nothing to do, so
+// the folder holds one state of the saves, also when they changed meanwhile. Own files are only ever read here.
+function dronline_files_seed(_dir)
+{
+    var mark = string_replace(_dir, "/", "") + ".seeding";
+    if (!directory_exists(_dir) || file_exists(mark))
+    {
+        if (!file_exists(mark) && !dronline_files_write_test(mark))
+            return "the folder for the session's saves can't be written: " + game_save_id + _dir + ".";
+        directory_create(_dir);
+        var names = dronline_files_names();
+        var copied = 1;
+        for (var turn = 0; copied > 0; turn++)
+        {
+            if (turn == 3)
+                return "your saves change while they are copied for the session. Close other copies of the game and start again.";
+            copied = 0;
+            for (var i = 0; i < array_length(names); i++)
+            {
+                var did = dronline_files_copy(names[i], _dir, mark);
+                if (did < 0)
+                    return "a save could not be copied to " + game_save_id + _dir + names[i] + ". The game must be able to write this file and " + mark + " next to the folder.";
+                copied += did;
+            }
+        }
+        file_delete(mark);
+        // left behind, it would make the next start copy again, into a folder that holds the session's progress by then
+        if (file_exists(mark))
+            return "the mark of the first copy can't be deleted: " + game_save_id + mark + ". Close other programs that use it and start again.";
+        drnet_log("session files: copied this machine's saves to " + _dir);
+    }
+    var test = _dir + "dronline_write_test.tmp";
+    if (!dronline_files_write_test(test))
+        return "the folder for the session's saves can't be written: " + game_save_id + _dir + ".";
+    file_delete(test);
+    return "";
+}
+
+// Brings one file of the first copy up to date: 1 = the folder changed, 0 = nothing to do, -1 = failed. The mark keeps
+// the hash of every file made here, so a file that somebody else put into the folder is known and never touched. A file
+// gets its name only when it is complete, and an old one goes before the mark names the new one: stopped anywhere, the
+// next start finds a missing file, not a wrong one.
+function dronline_files_copy(_name, _dir, _mark)
+{
+    var to = _dir + _name;
+    var part = _dir + "dronline_copying.tmp";
+    var own = file_exists(_name) ? md5_file(_name) : "";
+    var there = file_exists(to) ? md5_file(to) : "";
+    if (own == there)
+        return 0;
+    if (there != "")
+    {
+        ini_open(_mark);
+        var made = ini_read_string("copied", _name, "");
+        ini_close();
+        if (made != there)
+            return 0;
+    }
+    if (own != "")
+    {
+        if (file_exists(part))
+            file_delete(part);
+        file_copy(_name, part);
+        if (!file_exists(part) || md5_file(part) != own)
+            return -1;
+    }
+    if (there != "")
+    {
+        file_delete(to);
+        if (file_exists(to))
+            return -1;      // still the old one: with the new hash in the mark it would count as somebody else's file
+    }
+    if (own != "")
+    {
+        ini_open(_mark);
+        ini_write_string("copied", _name, own);
+        ini_close();
+        ini_open(_mark);
+        var noted = ini_read_string("copied", _name, "");
+        ini_close();
+        if (noted != own)
+            return -1;      // without its hash in the mark, the next start would take the copy for somebody else's file
+        file_rename(part, to);
+    }
+    var now = file_exists(to) ? md5_file(to) : "";
+    return (now == own) ? 1 : -1;
+}
+
+// Writes a file and an ini key into it, and reads both back.
+function dronline_files_write_test(_name)
+{
+    if (file_exists(_name))
+        file_delete(_name);
+    var f = file_text_open_write(_name);
+    if (f < 0)
+        return false;
+    file_text_write_string(f, "[test]");
+    file_text_writeln(f);
+    file_text_close(f);
+    if (!file_exists(_name))
+        return false;
+    ini_open(_name);
+    ini_write_string("test", "written", "yes");
+    ini_close();
+    ini_open(_name);
+    var ok = ini_read_string("test", "written", "") == "yes";
+    ini_close();
+    return ok;
+}
+
+// The files a session starts from: the saves of all chapters (0-2 the slots, 3-5 the finished chapters, 9 the last
+// save), what the menus show about them, and the settings.
+function dronline_files_names()
+{
+    var names = ["dr.ini", "keyconfig_mod.ini", "true_config.ini"];
+    for (var s = 0; s < 6; s++)
+        array_push(names, "keyconfig_" + string(s) + ".ini");
+    for (var c = 1; c <= 5; c++)
+    {
+        for (var s = 0; s < 10; s++)
+            array_push(names, "filech" + string(c) + "_" + string(s));
+    }
+    return names;
+}
+
+// The gameplay settings of the Local Multiplayer mod, in the order of their session flags (bits 8 to 13).
+function dronline_files_settings()
+{
+    return ["OLD_RHYTHM", "EASIER_BOSS", "SHARE_INV", "PREF_RALSEI", "P2_FEATHER_INVERT", "P3_FEATHER_INVERT"];
+}
+
+// Those settings as they are in the file, one bit each.
+function dronline_files_settings_bits()
+{
+    var keys = dronline_files_settings();
+    var name = dro_save_name("keyconfig_mod.ini");
+    var bits = 0;
+    if (file_exists(name))
+    {
+        ini_open(name);
+        for (var i = 0; i < array_length(keys); i++)
+        {
+            if (ini_read_real(keys[i], "1", 0) > 0)
+                bits |= (1 << i);
+        }
+        ini_close();
+    }
+    return bits;
+}
+
+// What must be the same on every machine, as session flags. Bits 4 to 7: hash of the key settings, 8 to 13: the mod's
+// settings, 14: the language (1 = Japanese), 15 to 18: hash of the seed, 19 to 31: hash of the saves this chapter
+// reads and the seed (so a seed that slips through the first one is still found). Bit 2, only from the host: it plays
+// on the co-op copy (saves=session). drnet.log gets the hash of every file.
+function dronline_files_flags()
+{
+    var flags = (dronline_files_keys() << 4) | (dronline_hex(string_copy(md5_string_utf8(string(global.dro_seed)), 1, 1)) << 15);
+    flags |= (dronline_files_settings_bits() << 8);
+    if (dronline_files_lang() == "ja")
+        flags |= (1 << 14);
+    if (global.dro_mode == "host" && global.dro_save_dir != "")
+        flags |= 4;
+    var chapter = dro_chapter();        // appended by the patcher; 0 = unknown, then every chapter's saves count
+    var all_files = "";
+    var report = "";
+    for (var c = max(1, chapter - 1); c <= ((chapter > 0) ? chapter : 5); c++)
+    {
+        for (var s = 0; s < 6; s++)
+        {
+            var save = "filech" + string(c) + "_" + string(s);
+            var sum = file_exists(dro_save_name(save)) ? md5_file(dro_save_name(save)) : "-";
+            all_files += save + " " + sum + "|";
+            if (sum != "-")
+                report += " " + save + " " + string_copy(sum, 1, 8);
+        }
+    }
+    var about = dronline_files_dr_ini(chapter);
+    report += " dr.ini " + string_copy(about, 1, 8);
+    var hash = md5_string_utf8(all_files + about + "|" + string(global.dro_seed));
+    flags |= ((dronline_hex(string_copy(hash, 1, 4)) >> 3) << 19);
+    drnet_log("session files: flags " + string(flags) + ", language " + dronline_files_lang() + "," + report);
+    return flags;
+}
+
+// Hash of the keyboard settings of the three slots, 0 to 15; without a file (or a key in it) the game's defaults count.
+function dronline_files_keys()
+{
+    var keys = [40, 39, 38, 37, 90, 88, 67, 13, 16, 17];
+    var text = "";
+    for (var s = 0; s < 3; s++)
+    {
+        var name = dro_save_name("keyconfig_" + string(s) + ".ini");
+        var there = file_exists(name);
+        if (there)
+            ini_open(name);
+        for (var i = 0; i < 10; i++)
+            text += string(there ? ini_read_real("KEYBOARD_CONTROLS", string(i), keys[i]) : keys[i]) + " ";
+        if (there)
+            ini_close();
+    }
+    return dronline_hex(string_copy(md5_string_utf8(text), 1, 1));
+}
+
+// The language the game will start in: the same rule as its own scr_84_init_localization.
+function dronline_files_lang()
+{
+    var lang = (string_copy(os_get_language(), 1, 2) != "ja") ? "en" : "ja";
+    var name = dro_save_name("true_config.ini");
+    if (file_exists(name))
+    {
+        ini_open(name);
+        lang = ini_read_string("LANG", "LANG", lang);
+        ini_close();
+    }
+    return lang;
+}
+
+// Hash of dr.ini without what may differ between equal saves: the clock time of a save, the sections of other
+// chapters' slots, the note whether the intro video was watched, [VHS] (chapter 3's, chapter 5 never reads it), and the
+// order (the engine turns it around with every write).
+function dronline_files_dr_ini(_chapter)
+{
+    var name = dro_save_name("dr.ini");
+    if (!file_exists(name))
+        return md5_string_utf8("none");
+    var own = (_chapter >= 2) ? "[G_" + string(_chapter) + "_" : "[G";      // chapter 1 has [G0] to [G9]; then all count
+    var lines = [];
+    var section = "";
+    var keep = true;
+    var f = file_text_open_read(name);
+    while (!file_text_eof(f))
+    {
+        var line = string_trim(file_text_read_string(f));
+        file_text_readln(f);
+        if (string_char_at(line, 1) == "[")
+        {
+            section = line;
+            keep = (string_char_at(line, 2) != "G" || string_pos(own, line) == 1) && string_pos("[video", line) != 1
+                && !(_chapter == 5 && line == "[VHS]");
+        }
+        else if (keep && line != "" && string_pos("Date=", line) != 1)
+            array_push(lines, section + line);
+    }
+    file_text_close(f);
+    array_sort(lines, true);
+    var text = "";
+    for (var i = 0; i < array_length(lines); i++)
+        text += lines[i] + "\n";
+    return md5_string_utf8(text);
+}
+
+function dronline_hex(_digits)
+{
+    var v = 0;
+    for (var i = 1; i <= string_length(_digits); i++)
+        v = v * 16 + max(0, string_pos(string_lower(string_char_at(_digits, i)), "0123456789abcdef") - 1);
+    return v;
+}
+
+// Once everybody is there (dronline_wait): the host's settings apply to every client; seed, saves and language must
+// already be the same. Returns "" or, in plain words, why this machine can't play along.
+function dronline_files_agree()
+{
+    if (global.dro_mode != "client")
+        return "";
+    var host = drnet_session();
+    var mine = global.dro_files_flags;
+    if (((host >> 15) & 15) != ((mine >> 15) & 15))
+        return "seed= in " + global.dro_ini + " differs from the host's. Set the same number on every PC and start again.";
+    if ((host >> 19) != (mine >> 19))
+        return "your saves differ from the host's. Copy dr.ini and all files whose names start with filech or keyconfig from the " + ((host & 4) ? "folder that the host plays on (dronline_session in the host's save folder, or dronline_session_<role>; the host's drnet log names it)" : "host's save folder") + " into " + game_save_id + string_replace(global.dro_save_dir, "/", "") + ", delete the ones the host does not have, and start again. That folder holds your co-op progress: keep a copy if yours is the newer one. Your own saves stay as they are. If it does not help, check that seed= is the same.";
+    if (((host >> 14) & 1) != ((mine >> 14) & 1))
+    {
+        ini_open(dro_save_name("true_config.ini"));
+        ini_write_string("LANG", "LANG", ((host >> 14) & 1) ? "ja" : "en");
+        ini_close();
+        if (dronline_files_lang() != (((host >> 14) & 1) ? "ja" : "en"))
+            return "the host's language can't be saved in " + game_save_id + dro_save_name("true_config.ini") + ". Is the file read-only?";
+        return "the host plays in " + (((host >> 14) & 1) ? "Japanese" : "English") + ". This is set for the session now; start the game again.";
+    }
+    var keys = dronline_files_settings();
+    var vars = ["oldrhythmgame", "easierBoss", "shareInv", "prefRalsei", "p2FeatherInvert", "p3FeatherInvert"];
+    global.dro_keys_differ = ((host >> 4) & 15) != ((mine >> 4) & 15);
+    if (global.dro_keys_differ)
+        drnet_log("session files: the key settings (keyconfig_*.ini) differ from the host's; dialogue that names a key, and the rhythm game when confirm and cancel are swapped, can go out of step");
+    if (((host >> 8) & 63) == 0 && !file_exists(dro_save_name("keyconfig_mod.ini")))
+        return "";      // all off on both: don't make a file that the host may not have (the game asks whether it exists)
+    if (((host >> 8) & 63) != ((mine >> 8) & 63))
+        drnet_log("session files: the host's settings apply here: " + string((host >> 8) & 63) + " instead of " + string((mine >> 8) & 63));
+    // in the file too: the menu and every loaded save read it again
+    ini_open(dro_save_name("keyconfig_mod.ini"));
+    for (var i = 0; i < array_length(keys); i++)
+    {
+        var on = (host >> (8 + i)) & 1;
+        ini_write_real(keys[i], "1", on);
+        variable_global_set(vars[i], on);
+    }
+    ini_close();
+    if (dronline_files_settings_bits() != ((host >> 8) & 63))
+        return "the host's settings can't be saved in " + game_save_id + dro_save_name("keyconfig_mod.ini") + ". Is the file read-only?";
+    return "";
 }
 
 // ---- virtual audio clock ----
@@ -1735,6 +2200,21 @@ function dro_audio_stop_all()
         ds_map_clear(dro_aud_map());
 }
 
+// Replaces audio_destroy_stream (patcher). The game frees its music without stopping it first (a door that fades the
+// music out), and a freed sound does not play any more. A loop has no end of its own in the table, so without this it
+// counted as playing for good, and the next room, which starts its music only when none plays, stayed silent.
+function dro_audio_destroy_stream(st)
+{
+    if (dronline_ready())
+    {
+        var m = dro_aud_map();
+        var ks = dro_aud_keys(st);
+        for (var i = 0; i < array_length(ks); i++)
+            ds_map_delete(m, ks[i]);
+    }
+    return audio_destroy_stream(st);
+}
+
 // Replaces audio_sound_length (patcher). A sound instance that has ended is unknown to the audio device, and each
 // machine's device ends it at its own time, so online the length comes from the table above.
 function dro_audio_length(idx)
@@ -1997,6 +2477,82 @@ function dronline_heart_endstep()
     var b = dronline_hit_bullet(1);
     if (b != noone)
         dro_heart_collide_p1(b);
+}
+
+// ---- FIGHT bar: a press counts where its player saw the bolt (issue #14) ----
+// With an input delay of D frames a press reaches the shared simulation D frames after its player pressed, and by
+// then the bolts on the bar are D frames further. So while the bar is there, every machine sends the number of the
+// frame its input was read in (as the event that otherwise carries a hit, drnet_set_aux), and everybody gets the age
+// of each player's input from it: the same number on every machine. The game then judges a press with the bar's
+// position of that many frames ago, which is what the player saw, and lets a bolt go as missed only when the oldest
+// input can no longer hit it. The hooks in the game's scripts come from the patcher (fight_hooks).
+//
+// The event: bit 29 = only the frame number, bit 30 = the frame of a press, bits 0-19 = the frame. Instance numbers
+// (hits) stay far below. drnet.dll knows bit 29: when the delay shrinks, two samples go out as one with one event, so
+// it shrinks only in a frame whose event is none or has that bit, and the frame of a press (or a hit) is never lost.
+function dronline_press_event(mine)
+{
+    var fresh = (mine & 112) & ~global.dro_press_bits;   // confirm, cancel, menu: the bar has a one-player mode with all three
+    global.dro_press_bits = mine;
+    if (global.dro_obj_press < 0 || !instance_exists(global.dro_obj_press))
+        return 0;
+    return ((fresh != 0) ? 1073741824 : 536870912) + (global.dro_netframe mod 1048576);
+}
+
+// Player p's event of the frame applied now: a hit (an instance number) or the frame its input was read in.
+// A frame without either is one frame older than the last: the delay just grew and the sample before is repeated, or
+// the bar has just appeared and the first inputs are from before it, when no bolt is near the target yet.
+function dronline_take_event(p, a)
+{
+    if (a < 536870912)
+    {
+        global.dro_hit[p] = a;
+        if (global.dro_lagf[p] && global.dro_obj_press >= 0 && instance_exists(global.dro_obj_press))
+            global.dro_press_age[p] = min(global.dro_press_age[p] + 1, 60);
+        else
+            global.dro_press_age[p] = 0;
+        return;
+    }
+    global.dro_hit[p] = 0;
+    global.dro_press_age[p] = clamp((global.dro_netframe - 1 - (a mod 1048576) + 1048576) mod 1048576, 0, 60);
+}
+
+// Around each button check of the bar (patcher): passes the answer on and remembers whose press it is.
+function dronline_pressed(p, v)
+{
+    if (v)
+    {
+        global.dro_press_by = p;
+        global.dro_press_at = dronline_ready() ? global.dro_frame : -1;
+        if (dronline_ready() && global.dro_net && global.dro_debug && variable_instance_exists(id, "boltframe"))
+        {
+            // per bolt: frames from the target, where the player saw it and where it is now
+            var line = "";
+            for (var b = 0; b < bolttotal; b++)
+                line += " " + string(boltchar[b]) + (boltalive[b] ? ":" : " gone:") + string(boltframe[b] - boltx + dronline_press_age()) + "/" + string(boltframe[b] - boltx);
+            drnet_log("fight bar: frame " + string(global.dro_frame) + " player " + string(p) + " press " + string(dronline_press_age()) + " frames old, bolts" + line);
+        }
+    }
+    return v;
+}
+
+// How many frames ago the player whose press is being judged saw the bar. 0 offline and without a delay.
+function dronline_press_age()
+{
+    if (!dronline_ready() || !global.dro_net || global.dro_connecting || global.dro_press_at != global.dro_frame)
+        return 0;
+    return global.dro_press_age[global.dro_press_by];
+}
+
+// The oldest input of all players: a bolt can still be hit until it is out of reach for that one.
+function dronline_press_late()
+{
+    if (!dronline_ready() || !global.dro_net || global.dro_connecting)
+        return 0;
+    var late = 0;
+    for (var p = 1; p <= global.dro_players && p <= 3; p++)
+        late = max(late, global.dro_press_age[p]);
+    return late;
 }
 
 // Before sending this frame's input: did a bullet touch my heart where I saw it in the last frame?
