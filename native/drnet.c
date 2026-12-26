@@ -80,7 +80,7 @@
  * Options: lag = extra one-way latency in ms added to every sent packet (testing), jitter = random extra
  * 0..jitter ms (testing), maxdelay = upper limit of the automatic delay (default 6), slack = ms of one-way
  * latency that fit into a frame without waiting (default 16), session = the host's session flags (bit 0: immortal
- * SOUL): the host sends them in WELCOME and every machine applies the host's, so settings that change the game stay
+ * SOUL, bit 1: leash): the host sends them in WELCOME and every machine applies the host's, so settings that change the game stay
  * the same everywhere (a client's own value is only logged).
  */
 #define WIN32_LEAN_AND_MEAN

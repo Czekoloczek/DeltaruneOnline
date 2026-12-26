@@ -30,6 +30,11 @@ maxdelay=6
 ; (host/client) opacity of the other players' SOULs in battle on your screen, so you never mistake another heart for
 ; your own: 0 = hidden, 1 = as in the game. Drawing only: their hearts still dodge and get hit on every machine.
 other_souls=0.1
+; (host/client) 1: players 2 and 3 can't walk off the screen. The camera follows Kris (player 1): a step that
+; would take their character further out of view is taken back, and a character the view left behind (out of view for
+; a second) is put next to Kris. Overworld only. Online the host's value applies on every machine. 0 (default) = as in
+; the mod: they can walk off the screen.
+leash=0
 ; testing only: extra latency in ms added to every packet this machine sends, and random extra 0..jitter ms
 lag=0
 jitter=0
@@ -50,6 +55,14 @@ debug=0
 ; 0 or no key = off. Never reachable from the network, but any program on this PC can connect, so leave it off
 ; unless you use it. Tried in the game in mode=solo and online on one PC, not yet between two PCs.
 ;agent=8765
+; (host/client) 1 (default): in the overworld an arrow at the edge of your screen points to every character that is out
+; of your view, your own included (labelled YOU). 0 = no arrows.
+;arrows=1
+; (host/client) shared (default): one camera that follows player 1, as in the game. own: in the overworld your screen
+; follows your own character once it leaves the shared view. Drawing only: the patcher makes the game's drawing code
+; compute what it stores from the shared camera, and in rooms with objects where it can't, your screen stays on the
+; shared view (docs/DESIGN.md, "Players off screen").
+;camera=shared
 ; testing only: 1 = immortal SOUL. Damage does not lower HP and there is no game over, so an AI player (or you) can
 ; get through battles while testing. Online the host's value applies on every machine (a client's own is only
 ; logged). Battles that the story wants you to lose still end as written. The status line shows IMMORTAL SOUL.
