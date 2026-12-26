@@ -1150,7 +1150,7 @@ function dronline_files_seed(_dir)
             {
                 var did = dronline_files_copy(names[i], _dir, mark);
                 if (did < 0)
-                    return "a save could not be copied to " + game_save_id + _dir + names[i] + ".";
+                    return "a save could not be copied to " + game_save_id + _dir + names[i] + ". The game must be able to write this file and " + mark + " next to the folder.";
                 copied += did;
             }
         }
@@ -1160,7 +1160,7 @@ function dronline_files_seed(_dir)
             return "the mark of the first copy can't be deleted: " + game_save_id + mark + ". Close other programs that use it and start again.";
         drnet_log("session files: copied this machine's saves to " + _dir);
     }
-    var test = _dir + "write_test.txt";
+    var test = _dir + "dronline_write_test.tmp";
     if (!dronline_files_write_test(test))
         return "the folder for the session's saves can't be written: " + game_save_id + _dir + ".";
     file_delete(test);
@@ -1174,7 +1174,7 @@ function dronline_files_seed(_dir)
 function dronline_files_copy(_name, _dir, _mark)
 {
     var to = _dir + _name;
-    var part = _dir + "copying.tmp";
+    var part = _dir + "dronline_copying.tmp";
     var own = file_exists(_name) ? md5_file(_name) : "";
     var there = file_exists(to) ? md5_file(to) : "";
     if (own == there)
@@ -1206,6 +1206,11 @@ function dronline_files_copy(_name, _dir, _mark)
         ini_open(_mark);
         ini_write_string("copied", _name, own);
         ini_close();
+        ini_open(_mark);
+        var noted = ini_read_string("copied", _name, "");
+        ini_close();
+        if (noted != own)
+            return -1;      // without its hash in the mark, the next start would take the copy for somebody else's file
         file_rename(part, to);
     }
     var now = file_exists(to) ? md5_file(to) : "";

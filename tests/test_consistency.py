@@ -236,13 +236,20 @@ class ReturnValues(unittest.TestCase):
         seed, copy = gml_body("dronline_files_seed"), gml_body("dronline_files_copy")
         self.assertEqual(re.findall(r"file_delete\((\w+)\)", seed), ["mark", "test"])
         self.assertEqual(re.findall(r"file_delete\((\w+)\)", copy), ["part", "to"])
-        self.assertIn('var to = _dir + _name;\n    var part = _dir + "copying.tmp";', copy)
+        self.assertIn('var to = _dir + _name;\n    var part = _dir + "dronline_copying.tmp";', copy)
+        # the mod's own files in the folder: names that nobody else uses there
+        self.assertEqual(re.findall(r'= _dir \+ "([^"]*)"', seed + copy),
+                         ["dronline_write_test.tmp", "dronline_copying.tmp"])
         # only a file that this copy made itself may be replaced
         self.assertIn("if (made != there)\n            return 0;", copy)
         # stopped at any point, the next start finds a missing file, never a wrong one or one it takes for somebody else's
         steps = ["made != there", "file_copy(_name, part)", "md5_file(part) != own", "file_delete(to)",
-                 "if (file_exists(to))\n            return -1;", "ini_write_string(", "file_rename(part, to)"]
+                 "if (file_exists(to))\n            return -1;", "ini_write_string(", "if (noted != own)\n            return -1;",
+                 "file_rename(part, to)"]
         self.assertEqual(steps, sorted(steps, key=copy.index))
+        # the hash is read back from the mark's file, not from the memory of the ini that is still open
+        self.assertRegex(copy, r'ini_write_string\("copied", _name, own\);\s*ini_close\(\);\s*ini_open\(_mark\);\s*'
+                               r'var noted = ini_read_string\("copied", _name, ""\);\s*ini_close\(\);\s*if \(noted != own\)')
         # an old file that could not be replaced is a failure, not a copy
         self.assertRegex(copy, r'var now = file_exists\(to\) \? md5_file\(to\) : "";\s*return \(now == own\) \? 1 : -1;\s*$')
         # the mark goes only after a pass that found nothing to copy, so the folder holds one state of the saves

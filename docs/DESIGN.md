@@ -232,9 +232,10 @@ save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so
 - The first start makes the folder and copies the client's own saves and settings into it (`dronline_files_seed`). A
   copy that was interrupted goes on at the next start. The file `dronline_session.seeding` marks it and holds the hash
   of every file the copy made, so a copy whose original changed since is made again, and the folder never mixes two
-  states of the saves. A file that somebody put into the folder is never overwritten. Later sessions go on from the
-  folder. If it can't be written, or another program holds the old copy of a file or the mark so that they can't be
-  replaced or deleted, the game says so and starts offline, on the own saves. The next start goes on with the copy.
+  states of the saves. A file that somebody put into the folder is never overwritten; only the names that start with
+  `dronline_` are the mod's own there. Later sessions go on from the folder. If it can't be written, the mark doesn't
+  keep a hash, or another program holds the old copy of a file or the mark so that they can't be replaced or deleted,
+  the game says so and starts offline, on the own saves. The next start goes on with the copy.
 - The host sends its gameplay settings, its language and short hashes of its seed, saves and key settings in the
   session flags of WELCOME (`dronline_files_flags`). Before the first shared frame a client takes over the settings,
   also in the folder's `keyconfig_mod.ini`, and reads them back: a file that can't be written would bring the old ones
