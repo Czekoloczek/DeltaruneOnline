@@ -106,8 +106,28 @@ that is a frame behind still reach the same last frame. Every machine changes ch
 fires Game End too, but the game goes on, so `dro_game_restart` suppresses that goodbye, and a player who sends
 input newer than their goodbye counts as back. Older input that arrives after the goodbye (sent just before it, or
 reordered) does not. With 3 players, a client gets the other client's input only through the host, so once the host
-said goodbye, a client counts any missing input as "left". A crash or a killed process sends nothing, so the 10 s
-timeout remains for those.
+said goodbye, a client counts any missing input as "left". The host therefore sends the other players' last inputs
+along with its goodbye, and a client gives packets that the goodbye overtook 250 ms to arrive. That holds for the other
+client's goodbye too: the host may have stopped because of it, and the message then names the player who left first. A
+crash or a killed process sends nothing, so the 10 s timeout remains for those.
+
+The host welcomes nobody before its own game waits for the players (the first `drnet_connect_poll`), although its
+network thread already hears them: up to then DELTARUNE can still fire Game End while it starts a chapter, and that
+goodbye would end the session for a player who has just been welcomed.
+
+**Packets from elsewhere.** The host takes a player's input, goodbye and hashes only from the address that said `HELLO`
+for that player, and only once everybody is in; a client takes them only from the host. Otherwise a game of an earlier
+session that is still closing would end the new one with its goodbye. A client repeats its hash of frame 0, which it
+sent before it was connected. If two games say `HELLO` with the same player number, the one that is here keeps it as
+long as it goes on calling, and the host's waiting screen says that two players use the same number. Once the second
+game has asked, the host starts the session only after the first one has called again: if the first one crashed, it is
+silent, and the second one gets its place after 1 s instead of being shut out of a session with a dead game. The number
+is a setting and proves nothing: there are no passwords, so any game with the same build that can reach the host's port
+can take a free place. The network between the players should be private, such as a WireGuard VPN. The address check
+does not tell two sessions between the same address and port apart, because packets carry no session number (that needs
+a new protocol): a goodbye of the old host that arrives after a new host took over its port stops a client that is
+still calling, which then has to join again, and a late `LEAVE` from a client's old game stops the host if the new one
+got the same port and has not sent its first input yet.
 
 **Leaving before everybody is there** (issue #58). With 3 players the host welcomes nobody until both clients have
 said `HELLO`, so a client can leave while the host still waits for the other one. If the host went on counting it, it
@@ -120,11 +140,19 @@ screen's count (`drnet_lobby`) drops with it, and a client that was only slow co
 `HELLO` sent before the `LEAVE` but arriving after it (reordered, or held in the test lag queue) would count a player
 who is gone, so for 2 s after a `LEAVE` the host ignores `HELLO` from that address, also when the `LEAVE` overtook all
 of them; a game that starts again gets a new port. A client sends `LEAVE` only once it has said `HELLO`, so the Game
-End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. With 2
-players this cannot happen, since the host connects the moment its only client says `HELLO`. Protocol-5 builds from
-before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol change. What remains is a
-client that crashes in the 2 s before the last player arrives, and a `HELLO` from before a `LEAVE` that arrives more
-than 2 s late.
+End that DELTARUNE fires when it restarts itself at chapter start, before the first `HELLO`, sends nothing. A `LEAVE`
+that crosses the host's `WELCOME` arrives when the host already plays, also with 2 players; it counts as a goodbye
+without input, so the host stops at once and tells the others who left. The host ignores a `LEAVE` from a client whose
+input it has: that is a late one of an earlier session, because a client that plays says goodbye with `BYE`. A client
+whose `WELCOME` got lost hears only that goodbye: it stops waiting then, because the host's port closes and nothing
+answers its `HELLO` any more. With 3 players it waits 250 ms first, so that it can name the player who left even if that
+goodbye arrives after the host's.
+Protocol-5 builds from before `LEAVE` ignore it, and the 2 s rule works with any client, so this needs no protocol
+change. What remains is a client that crashes in the 2 s before the last player arrives (unless it was started again
+and has already asked for its place, see above), and a `HELLO` from before a `LEAVE` that arrives more than 2 s late.
+
+Neither `delay` nor `maxdelay` can be more than 7 frames: a packet repeats the last 16 frames, and after a lost packet
+that covers what the others may still miss only while two machines' delays add up to 14 at most.
 
 `delay=<frames>` in `dronline.ini` fixes *D* instead; with a fixed 0 the game waits out the network every
 frame and slows down above roughly 30 ms ping.
@@ -307,6 +335,12 @@ They also run on every pull request and push to main (`.github/workflows/tests.y
   `LEAVE`, with `LEAVE` and 300 ms test latency (so its last `HELLO`s reach the host after the `LEAVE`), and killed
   without a word (`test_drnet … lobby` / `lobby-crash`). The host's count of players (`drnet_lobby`) must drop back,
   the host must wait for a new player 2 instead of starting with player 3 alone, and all three must end in sync.
+- `python3 native/test_packets.py`: a script plays the missing side and sends what a normal game does not send: a
+  stranger's goodbye, input and hash, a `LEAVE` that crosses `WELCOME` (with 3 players also when a `WELCOME`
+  gets lost, with the goodbyes in either order), two games with the same player number (also when the first one
+  crashed), a `LEAVE` from a client that already plays, a host's goodbye that overtakes another player's last input or
+  goodbye, and a delay setting above the limit. It also has a host whose game says goodbye before it waits for the
+  players, as at the start of a chapter, and compares the input that the host passes on with what was sent.
 - `python3 native/test_agent.py [solo] [long] [online]`: the Agent API of the DLL, with `test_agent.exe` standing
   in for the game (see "Agent API" below). About a minute; CI runs it on Linux under Wine and on Windows.
   `tests/test_agent_client.py`, among the unit tests, covers `tools/agent_client.py` without a game or a network

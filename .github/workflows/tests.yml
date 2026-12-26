@@ -56,6 +56,11 @@ jobs:
         run: |
           export WINE="$(command -v wine || command -v wine64)"
           python3 native/test_agent.py
+      # Skrypt udaje brakujących graczy: obce i spóźnione pakiety, pożegnanie przed ostatnim wejściem, za długie delay.
+      - name: Pakiety, których zwykła gra nie wysyła
+        run: |
+          export WINE="$(command -v wine || command -v wine64)"
+          python3 native/test_packets.py
 
   # To samo na prawdziwym Windowsie: prawdziwy Winsock i ładowanie DLL zamiast ich odpowiedników z Wine.
   # Gracze na Windowsie uruchamiają grę dokładnie tak. Na prywatnym repo minuty Windowsa liczą się podwójnie.
@@ -87,3 +92,7 @@ jobs:
         run: |
           PY="$(PYTHON=python sh tools/find_python.sh)"
           "$PY" native/test_agent.py
+      - name: Pakiety, których zwykła gra nie wysyła
+        run: |
+          PY="$(PYTHON=python sh tools/find_python.sh)"
+          "$PY" native/test_packets.py

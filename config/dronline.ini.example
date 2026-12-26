@@ -23,9 +23,9 @@ host=192.168.1.10
 port=7845
 ; input delay in frames. auto (default): picked from the measured ping so the game never waits;
 ; your own SOUL is drawn and hit without delay anyway. A number fixes it (0 = wait for the network
-; every frame, which slows the game down above roughly 30 ms ping).
+; every frame, which slows the game down above roughly 30 ms ping), up to 7.
 delay=auto
-; upper limit for delay=auto
+; upper limit for delay=auto, at most 7
 maxdelay=6
 ; (host/client) opacity of the other players' SOULs in battle on your screen, so you never mistake another heart for
 ; your own: 0 = hidden, 1 = as in the game. Drawing only: their hearts still dodge and get hit on every machine.

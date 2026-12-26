@@ -12,7 +12,7 @@
 //   port   = 7845                              (host/client) UDP port, the host must have it open
 //   delay  = auto                              (host/client) input delay in frames: auto = from the measured ping, so the game
 //                                              never waits; your own SOUL is still drawn without delay. A number fixes it.
-//   maxdelay = 6                               (host/client) upper limit for delay=auto
+//   maxdelay = 6                               (host/client) upper limit for delay=auto, at most 7
 //   lag    = 0                                 (testing) extra one-way latency in ms added to every packet this machine sends
 //   jitter = 0                                 (testing) random extra 0..jitter ms per packet
 //   player = 1 | 2 | 3                         local player

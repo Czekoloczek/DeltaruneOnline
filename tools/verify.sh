@@ -25,6 +25,8 @@ else
         sh native/test_pair.sh $args
     done
     sh native/test_handshake.sh
+    # packets that a normal game does not send must not disturb a session
+    "$PY" native/test_packets.py
     "$PY" native/test_agent.py
 fi
 echo "verify: OK"
