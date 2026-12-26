@@ -551,6 +551,13 @@ def export_check(out):
         raise SystemExit("UndertaleModTool could not write the object parents (%s): a data.win built without them "
                          "would differ from the other players' builds of the same files, and the handshake would "
                          "refuse it. Fix that and build again." % "; ".join(fails))
+    # everything was exported, only the file that says so is missing: the build goes on, but a folder kept with --keep
+    # can't show tools/scan_camera_draw.py that it is whole
+    for l in out.splitlines():
+        if l.startswith("COMPLETE_FAIL"):
+            print("    note: _export_complete.txt could not be written (%s). This build is not affected, but "
+                  "tools/scan_camera_draw.py will not accept its work/code folder: build again with --keep for the "
+                  "report" % l[len("COMPLETE_FAIL"):].strip())
     return int(m.group(1))
 
 

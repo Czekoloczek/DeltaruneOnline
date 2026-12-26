@@ -3,7 +3,9 @@
 The GML snippets below are written for these tests and only imitate the shape of the game's code;
 nothing from the game or the mod is stored here. Run: python3 -m unittest discover -s tests -v
 """
+import contextlib
 import copy
+import io
 import os
 import re
 import sys
@@ -271,6 +273,16 @@ class ExportCheck(unittest.TestCase):
     def test_no_report_stops(self):
         with self.assertRaises(SystemExit):
             dp.export_check("something else\n")
+
+    def test_an_export_that_cannot_say_it_is_complete_builds_and_says_so(self):
+        # the output of UndertaleModTool is not shown, so without this note nothing would say why
+        # tools/scan_camera_draw.py refuses the folder of a build that worked
+        for out, noted in (("COMPLETE_FAIL disk full\nEXPORT_OK 7 entries, failed 0\n", True),
+                           ("EXPORT_OK 7 entries, failed 0\n", False)):
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(dp.export_check(out), 7)
+            self.assertEqual("_export_complete.txt could not be written (disk full)" in printed.getvalue(), noted)
+            self.assertEqual("scan_camera_draw.py" in printed.getvalue(), noted)
 
 
 class PlayerAmount(unittest.TestCase):
