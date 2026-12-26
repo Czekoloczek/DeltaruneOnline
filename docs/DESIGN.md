@@ -336,7 +336,8 @@ text. To replay a two-player session: record it with the same `delay=<frames>` o
 picks the delay from the ping, and a different delay moves every input), then give each machine its own
 recording as `script=` with that delay and the same saves and seed. The recording holds only the input, so the host
 also needs the `leash` and `immortal` values it had then: both change what the same input does, and the line
-`connected at frame ...` in each `drnet.log` of the recorded session names them. The status line shows
+`connected at frame ...` in each `drnet.log` of the recorded session names them (`drnet_<role>.log` where the copy
+was started with `DRONLINE_ROLE=<role>` and has its own `dronline_<role>.ini`). The status line shows
 `script n/total` and `REC`, and `drnet.log` notes when the script starts and ends.
 
 A script covers one launch of the chapter: after a chapter change the new process starts it from the top again.
@@ -608,15 +609,19 @@ even its own player. There are three answers, and each can be turned on or off:
   function in it does: `spawn(camerax())` where `spawn = scr_spawn_at` counts as `scr_spawn_at(camerax())`, and so
   does `self.spawn(camerax())` where the instance's `spawn` holds it, also where a script is called `spawn`; a camera
   value in the arguments of a call that changes state counts also where the function keeps something of its own as
-  well (`marker = cameray()` in `scr_spawn_at`). Where such a function reads or moves the camera, that lists the
+  well (`marker = cameray()` in `scr_spawn_at`), and so does a camera value that chooses the function
+  (`f = (camerax() > 100) ? scr_x : scr_y`) or the instance the call names (`inst.f()`). Where such a function reads
+  or moves the camera, that lists the
   object; for that a method is found by name, whichever object defines it, which errs on the side of listing. A
   function passed to a script as an argument (a parameter, a bare `arg0`, `arg1` and so on in the decompiled code,
-  holds whatever each call passes; `self.arg0` is the instance's variable), kept in an array or a struct, or returned
-  by a call and kept in a variable (`f = pick()`) is not followed. A variable that gets one of several
+  holds whatever each call passes; `self.arg0` is the instance's variable), written out in a struct
+  (`{ f: scr_x }`), or returned by a call and kept in a variable (`f = pick()`: in the game such a value is mostly a
+  number or an instance) is not followed. A variable that gets one of several
   (`f = k ? scr_x : scr_y`, `f = g ?? scr_x`) can hold each of them. Drawing code that runs one which
   `script_execute()` or `method_call()` gets from an expression (`script_execute(k ? a : b)`), or that calls
   one straight from an array or from what another call returns (`list[0]()`, `pick()()`), or through a parameter
-  (`arg0()`, also after `f = arg0` and `g = f ?? scr_x`, by the name of the variable), or that calls a local variable
+  (`arg0()`), or through a variable that got it from an array or a parameter (`f = list[0]`,
+  `f = variable_struct_get(s, "f")`, `f = arg0`, then `g = f ?? scr_x`, by the name of the variable), or that calls a local variable
   named like a script, keeps the own camera off, because any function could run there. A user event run on,
   or the destruction or creation of, an instance the analysis can't name (a variable, also one whose name starts with `obj_` where the game's code binds that name as a variable,
   as in

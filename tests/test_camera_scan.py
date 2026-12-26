@@ -1624,6 +1624,54 @@ class CameraRules(unittest.TestCase):
                                 ("f(a ?? b, k ? c : d)", [(None, "f(a ?? b, k ? c : d)")])):
             self.assertEqual(cs.function_values(value), expected, value)
 
+    def test_a_variable_that_got_its_function_from_an_array(self):
+        # any function could be in it; what a field of any instance holds is known by the field's name
+        scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
+                   "gml_GlobalScript_scr_safe": script("scr_safe", "", "    draw_self();\n")}
+        for create, unsafe_too in (("g = k ? scr_safe : list[0];", True), ("g = list[i][0];", True),
+                                   ("g = map[? k];", True), ("g = global.list[0];", True), ("g = pick(1)[0];", True),
+                                   ("g = variable_struct_get(s, \"f\");", True), ("g = ds_map_find_value(m, 1);", True),
+                                   ("g = asset_get_index(\"scr_a\");", True), ("g = array_get(list, 0);", True),
+                                   ("f = list[0];\ng = f ?? scr_safe;", True), ("g = method(self, list[0]);", True),
+                                   ("g = k ? pick(function()\n{\n    n = 1;\n}) : scr_safe;", True),
+                                   ("list[0].f = scr_a;\ng = list[1].f;", True),
+                                   ("list[0].f = scr_safe;\ng = list[1].f;", False),
+                                   ("g = scr_safe;\nf = list[0];", False), ("g = k ? scr_safe : undefined;", False),
+                                   ("g = scr_safe;\nif (k)\n    g = 0;", False), ("g = 1 + list[0];", False),
+                                   ("g = k ? scr_safe : [1, 2];", False),
+                                   # what any other call returns is not followed: mostly a number or an instance
+                                   ("g = pick(list[0]);", False), ("g = k ? scr_safe : pick(size(1) + 2);", False)):
+            _, _, unsafe = self.rules({**scripts, "gml_Object_obj_v_Create_0": create, "gml_Object_obj_v_Draw_0": "g();"})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, create)
+        # what such a field's function makes counts too: obj_bad stores the camera in its Create event
+        for made in ("obj_bad", "obj_safe"):
+            _, _, unsafe = self.rules({
+                "gml_GlobalScript_scr_mk": script("scr_mk", "", "    instance_create_depth(0, 0, 0, %s);\n" % made),
+                "gml_Object_obj_bad_Create_0": "x = camerax();", "gml_Object_obj_safe_Create_0": "image_index = 1;",
+                "gml_Object_obj_v_Create_0": "list[0].f = scr_mk;", "gml_Object_obj_v_Draw_0": "list[0].f();"})
+            self.assertEqual("obj_v" in unsafe, made == "obj_bad", made)
+
+    def test_a_function_or_an_instance_that_the_camera_chooses(self):
+        # what the call changes depends on the camera, though none of its arguments does
+        code = {"gml_GlobalScript_scr_move": script("scr_move", "", "    x += 1;\n"),
+                "gml_GlobalScript_scr_safe": script("scr_safe", "", "    draw_self();\n"),
+                "gml_Object_obj_t_Create_0": "hit = function()\n{\n    hp -= 1;\n};\nshow = function()\n{\n"
+                                             "    draw_self();\n};"}
+        near = "instance_nearest(camerax(), 0, obj_t)"
+        for draw, unsafe_too in (("var f = (camerax() > 100) ? scr_move : scr_safe;\nf();", True),
+                                 ("var f = scr_safe;\nif (camerax() > 100)\n    f = scr_move;\nf();", True),
+                                 ("var f = (x > 100) ? scr_move : scr_safe;\nf();", False),
+                                 ("var f = (camerax() > 100) ? scr_safe : scr_safe;\nf();", False),
+                                 ("var i = %s;\ni.hit();" % near, True), (near + ".hit();", True),
+                                 ("var i = [%s];\ni[0].hit();" % near, True), ("var i = %s;\ni.show();" % near, False),
+                                 ("var i = instance_nearest(x, 0, obj_t);\ni.hit();", False)):
+            _, _, unsafe = self.rules({**code, "gml_Object_obj_v_Draw_0": draw})
+            self.assertEqual("obj_v" in unsafe, unsafe_too, draw)
+        # an instance variable that only drawing uses gets the function from the shared camera
+        t, _, unsafe = self.rules({**code, "gml_Object_obj_v_Draw_0": "g = (camerax() > 9) ? scr_move : scr_safe;\ng();"})
+        self.assertIn("g = dro_cam_o(", t["gml_Object_obj_v_Draw_0"])
+        self.assertEqual(dict(unsafe), {})
+
     def test_a_local_variable_named_like_a_script_hides_the_script(self):
         scripts = {"gml_GlobalScript_scr_a": "function scr_a()\n{\n    global.spot = camerax();\n}",
                    "gml_GlobalScript_scr_b": script("scr_b", "", "    draw_self();\n")}
@@ -1632,7 +1680,12 @@ class CameraRules(unittest.TestCase):
                                        ("    draw_self();\n", "var scr_b = scr_a;\nscr_b();", True),
                                        # scr_run's variable is not the script that the drawing code calls
                                        ("    var scr_b = arg0;\n    draw_text(scr_b, (scr_b), 0);\n",
-                                        "scr_run(1);\nscr_b();", False)):
+                                        "scr_run(1);\nscr_b();", False),
+                                       # nor is the one of a function made in that code, only of that function itself
+                                       ("    draw_self();\n", "sort = function()\n{\n    var scr_b = 0;\n};\nscr_b();",
+                                        False),
+                                       ("    draw_self();\n", "sort = function()\n{\n    var scr_b = scr_a;\n"
+                                        "    scr_b();\n};\nscr_b();", True)):
             _, _, unsafe = self.rules({**scripts, "gml_GlobalScript_scr_run": script("scr_run", "arg0", body),
                                        "gml_Object_obj_v_Draw_0": draw})
             self.assertEqual("obj_v" in unsafe, unsafe_too, body + draw)

@@ -241,6 +241,15 @@ def call_args(expr, upto=None):
     return out
 
 
+def callee(expr, end):
+    """What a call whose name ends at `end` runs, as written: f, inst.f, list[i].f, scr_near(a, b).f."""
+    k, depth = end, 0
+    while k and (depth or expr[k - 1] in "_.)]" or expr[k - 1].isalnum()):
+        depth += (expr[k - 1] in ")]") - (expr[k - 1] in "([")
+        k -= 1
+    return expr[k:end]
+
+
 def cam_write(s):
     """Whether the line moves a camera or gives the view another camera (CAM_WRITE), also through view_camera[i] = c
     with any index: the brackets are matched, so an index that holds brackets of its own counts too."""
@@ -790,6 +799,9 @@ class Body:
         args = {}
         for name, text in call_args(expr):
             args.setdefault(name, []).append(text)
+        # the camera can also choose which function runs (f = k ? scr_x : scr_y) or for which instance (inst.f())
+        for m in CALL.finditer(expr):
+            args[m.group(1)].append(callee(expr, m.end(1)))
         # a camera value that decides inside the expression (?:, &&, ||) whether a call runs gates that call
         gated = bool(re.search(r"\?|&&|\|\||\band\b|\bor\b", expr)) and self.is_cam(expr, tainted)
         under = under or gated
@@ -1400,13 +1412,14 @@ def analyze(texts, parents=None):
 
     def runs_any(code):
         """Whether the code calls a function that could be any: one given by an expression or held by a parameter
-        (DISPATCH), or by a variable that got it from a parameter (handed). A bare call of a script's name runs the
-        script, unless this code has a local variable of that name: then what the variable holds, read as any."""
-        calls = QUALIFIED_CALL.findall(code)
-        shadowed = {name for dot, name in calls if not dot and name in funcs}
-        if DISPATCH.search(code) or any(name in handed and (dot or name not in funcs) for dot, name in calls):
+        (DISPATCH), or by a variable that got it from one of these (handed). A bare call of a script's name runs the
+        script, unless the function it is in has a local variable of that name: then what that holds, read as any."""
+        calls = [(k, *c) for k, line in enumerate(code.split("\n")) for c in QUALIFIED_CALL.findall(line)]
+        if DISPATCH.search(code) or any(name in handed and (dot or name not in funcs) for _, dot, name in calls):
             return True
-        return bool(shadowed) and any(name in shadowed for _, name in local_functions(code.split("\n"))[1])
+        shadowed = [(k, name) for k, dot, name in calls if not dot and name in funcs]
+        scope, declared, _ = local_functions(code.split("\n")) if shadowed else ((), (), ())
+        return any((scope[k], name) in declared for k, name in shadowed)
 
     @functools.lru_cache(None)
     def script_runs_any(f):
@@ -1751,7 +1764,6 @@ SCRIPT_EXECUTE = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(\s*"
 # from an array or from what another call returns, list[0]() and pick()(), or through a parameter (PARAM), arg0(), which
 # script_execute(arg0) reads as too
 DISPATCH = re.compile(r"\b(?:script_execute(?:_ext)?|method_call)\s*\(|[\])]\s*\(|(?<![.\w])arg(?:ument)?\d+\s*\(")
-REF_VALUE = re.compile(r"(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)")
 METHOD_WRAP = re.compile(r"method\s*\((.*)\)")
 # a parameter of the function the line is in (the decompiler names them arg0, arg1, ...): it holds what the caller
 # passes, which the analysis does not follow, and is no variable that other code shares
@@ -1768,7 +1780,8 @@ def direct_calls(text):
 
 def function_values(value, bind=None):
     """(bind, value) for each function that the expression can give: itself, or the operands of a ?? b and the branches
-    of k ? a : b (not k), also nested; for method(inst, f) it is f, with inst as bind (the outermost one binds it)."""
+    of k ? a : b (not k), also nested; for method(inst, f) it is f, with inst as bind (the outermost one binds it).
+    The decompiler writes ? and : on the line where the part before them ends."""
     whole = unwrap(value).replace("??", "\0")
     parts = split_top(whole, "?")   # what stands right before a ? is a condition
     given = [v for k, part in enumerate(parts, 1) for branch in split_top(part, ":")[:None if k == len(parts) else -1]
@@ -1782,6 +1795,32 @@ def function_values(value, bind=None):
     return [(bind, whole.replace("\0", "??"))]
 
 
+# a value that flat() leaves as an element of something: list[0], or read with a built-in function
+ELEMENT = re.compile(r"[A-Za-z_][\w.#%]*#|(?:variable_\w+|struct|array|ds_[a-z]+)_(?:get|find_value|pop)%|asset_get_index%")
+
+
+def flat(expr):
+    """The expression with # for each [...] and % for each (...) in it: a#.f for a[i].f, pick%# for pick(k)[0]."""
+    e, n = re.sub(r"\s*\.\s*", ".", expr.strip()), 1
+    while n:
+        e, k = re.subn(r"\([^][()]*\)", "%", e)
+        e, n = re.subn(r"\[[^][()]*\]", "#", e)
+        n += k
+    return e
+
+
+def named_value(value):
+    """(receiver, name) of the variable or script that a value (function_values()) names, the receiver as flat() gives
+    it, None for a bare name. (None, "") where it can be any function: a parameter, an ELEMENT, a function made there, or
+    a call that goes on over the next lines, where other branches of a choice can follow. None for the rest: a constant,
+    a calculation, or what a call returns, in the game mostly a number or an instance."""
+    v = flat(value)
+    m = re.fullmatch(r"(?:([A-Za-z_][\w.#%]*)\.)?([A-Za-z_]\w*)", v)
+    if m and not PARAM.fullmatch(v):
+        return m.groups()
+    return (None, "") if m or "(" in v or FUNC_OPEN.match(value) or ELEMENT.fullmatch(v) else None
+
+
 def function_refs(texts, methods, scripts):
     """(refs, handed). refs: name -> the functions that a variable of that name can hold, ("method", m) of `methods`
     and ("script", s) of `scripts`: one given a function by a plain assignment (f = shake, self.f = obj.shake,
@@ -1790,24 +1829,23 @@ def function_refs(texts, methods, scripts):
     (self.shake, obj.shake) is that instance's variable, also where a script has the name; a bare one can be the
     script. A parameter (arg0, arg1, ...) holds what the caller passes, which is not followed, and is not shared with
     other functions' parameters of that name; that is the bare name only: self.arg0 and inst.arg0 are instance
-    variables like any other. handed: the names of the variables that can hold a parameter's value (f = arg0,
-    f = arg0 ?? scr_x) or a function made inside such a choice, also through others: what they hold could be any."""
+    variables like any other. handed: the names of the variables that can hold any function, also through others: one
+    that a parameter or an array gives (f = arg0, f = arg0 ?? scr_x, f = list[0]), or one made inside a choice
+    (named_value())."""
     given, handed = defaultdict(set), set()
     for text in texts.values():
         for s in chain.from_iterable(statements([strip_strings(line) for line in text.split("\n")])):
             m = match_assign(s)
-            if not m or m.group("op") != "=" or "[" in m.group("lhs"):
-                continue
-            lhs = re.sub(r"\s+", "", m.group("lhs"))
+            lhs = flat(m.group("lhs")) if m and m.group("op") == "=" else "#"
             name = lhs.split(".")[-1]
-            if "." not in lhs and PARAM.fullmatch(name):
+            if "#" in name or PARAM.fullmatch(lhs):
                 continue
             for _, value in function_values(m.group("rhs")):
-                r = REF_VALUE.fullmatch(value)
-                if PARAM.fullmatch(value) or FUNC_OPEN.match(value) and not METHOD_DEF.search(s):
+                via, held = named_value(value) or (None, None)
+                if held:
+                    given[name].add((held, via is not None))
+                elif held is not None and not METHOD_DEF.search(s):
                     handed.add(name)
-                elif r:
-                    given[name].add((r.group(1), "." in value))
     refs = {}
     grew = True
     while grew:
@@ -1950,8 +1988,8 @@ def function_defs(texts, scripts):
                 lhs = lhs.split(".") if "." in lhs else [d.group(1)]     # var f = function: the line's own
             else:
                 a = match_assign(plain)
-                if a and a.group("op") == "=" and "[" not in a.group("lhs"):
-                    lhs = re.sub(r"\s+", "", a.group("lhs")).split(".")
+                if a and a.group("op") == "=" and "#" not in flat(a.group("lhs")).split(".")[-1]:
+                    lhs = flat(a.group("lhs")).split(".")
             own = lhs is not None and (len(lhs) == 1 or (len(lhs) == 2 and lhs[0] == "self"))  # the line's instance's
             made = VAR if own else (here or "?")     # self where the line runs
             bound = body = None
@@ -1971,11 +2009,11 @@ def function_defs(texts, scripts):
                 found[lhs[-1]].append((owner, "body", ([strip_strings(x) for x in body], bound)))
                 continue
             for bind, value in function_values(a.group("rhs")):
-                r = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)", value)
-                if r and not PARAM.fullmatch(value):
-                    via, bound = r.group(1), None if bind is None else method_binding(bind, lhs, own, made)
+                via, name = named_value(value) or (None, "")
+                if name:
+                    bound = None if bind is None else method_binding(bind, lhs, own, made)
                     holder = made if via in (None, "self") else (via if is_object(via) else "?")
-                    found[lhs[-1]].append((owner, "ref", (r.group(2), holder, bound, via is not None)))
+                    found[lhs[-1]].append((owner, "ref", (name, holder, bound, via is not None)))
     for entry, text in texts.items():
         m = OBJ_EVENT.match(entry)
         walk(entry, text.split("\n"), m.group("obj") if m else None)
@@ -2121,11 +2159,11 @@ def local_functions(lines, recv=None):
             defs[(scope[i], name)].append(("body", [strip_strings(x) for x in method_body(lines, i)], bound))
             continue
         for bind, value in function_values(a.group("rhs")):
-            r = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)", value)
-            if r and not PARAM.fullmatch(value):
-                via, bound = r.group(1), UNBOUND if bind is None else local_binding(bind, cur)
+            via, held = named_value(value) or (None, "")
+            if held:
+                bound = UNBOUND if bind is None else local_binding(bind, cur)
                 holder = cur if via in (None, "self") else (via if is_object(via) else "?")
-                defs[(scope[i], name)].append(("ref", r.group(2), holder, bound, via is None))
+                defs[(scope[i], name)].append(("ref", held, holder, bound, via is None))
     return scope, declared, defs
 
 
