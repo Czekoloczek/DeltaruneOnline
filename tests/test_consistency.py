@@ -17,6 +17,7 @@
   online too. The game may use the value: Chapter 5's canopy shadows seed the generator with what randomize()
   returns, and an online path that returned nothing crashed both machines in the same frame.
 """
+import ast
 import inspect
 import os
 import re
@@ -115,8 +116,13 @@ RETURNS_NOTHING = {
 }
 
 
+def without_comments(code):
+    """GML without its comments, strings kept: a line that is commented out must not pass for code."""
+    return dp.SKIP_RX.sub(lambda m: m.group(0) if m.group(0)[0] in '"@' else "", code)
+
+
 def gml_body(name):
-    """The body of a GML function, from its opening brace to the matching closing one."""
+    """The body of a GML function without its comments, from its opening brace to the matching closing one."""
     m = re.search(rf"^function\s+{re.escape(name)}\s*\([^)]*\)\s*\{{", GML, re.M)
     if not m:
         return None
@@ -136,7 +142,7 @@ def gml_body(name):
         else:
             depth += {"{": 1, "}": -1}.get(c, 0)
         i += 1
-    return GML[m.end():i - 1] if depth == 0 else None
+    return without_comments(GML[m.end():i - 1]) if depth == 0 else None
 
 
 def rule_pairs():
@@ -199,7 +205,7 @@ class ReturnValues(unittest.TestCase):
             self.assertEqual(len(re.findall(rf"\b{fn}\((?:dro_save_name\(\w+\)(?:, )?)+\)", body)), 1, fn)
             self.assertEqual(body.count("dro_save_name("), args, fn)
         self.assertEqual(re.findall(r"function (\w+)", "".join(
-            f for f in re.split(r"(?=^function )", GML, flags=re.M) if re.search(r"dro_save_dir = (?!\"\")", f))),
+            f for f in re.split(r"(?=^function )", without_comments(GML), flags=re.M) if re.search(r"dro_save_dir = (?!\"\")", f))),
             ["dronline_files_begin"], "only this function may switch to the session's files")
         init = gml_body("dronline_init")
         self.assertLess(init.index("dronline_files_begin("), init.index("drnet_start("))
@@ -235,18 +241,24 @@ class ReturnValues(unittest.TestCase):
         self.assertIn("if (made != there)\n            return 0;", copy)
         # stopped at any point, the next start finds a missing file, never a wrong one or one it takes for somebody else's
         steps = ["made != there", "file_copy(_name, part)", "md5_file(part) != own", "file_delete(to)",
-                 "ini_write_string(", "file_rename(part, to)"]
+                 "if (file_exists(to))\n            return -1;", "ini_write_string(", "file_rename(part, to)"]
         self.assertEqual(steps, sorted(steps, key=copy.index))
+        # an old file that could not be replaced is a failure, not a copy
+        self.assertRegex(copy, r'var now = file_exists\(to\) \? md5_file\(to\) : "";\s*return \(now == own\) \? 1 : -1;\s*$')
         # the mark goes only after a pass that found nothing to copy, so the folder holds one state of the saves
         self.assertRegex(seed, r"for \(var turn = 0; copied > 0; turn\+\+\)")
         self.assertLess(seed.index("copied += did"), seed.index("file_delete(mark)"))
+        self.assertRegex(seed, r'file_delete\(mark\);\s*if \(file_exists\(mark\)\)\s*return "',
+                         "with the mark left behind, the next start would copy into the session's progress")
         self.assertLess(seed.index("dronline_files_write_test(mark)"), seed.index("directory_create("),
                         "without the mark an empty folder would count as finished")
 
     def test_the_patcher_uses_the_file_check(self):
-        source = inspect.getsource(dp.patch)
-        self.assertIn("file_check(texts)", source)
-        self.assertRegex(source, r"module = .*\+ number_gml")
+        # from the syntax tree: the text of a call also stands in a comment or in a string
+        steps = [s for s in ast.parse(inspect.getsource(dp.patch)).body[0].body if isinstance(s, (ast.Assign, ast.Expr))]
+        self.assertIn("file_check(texts)", [ast.unparse(s.value) for s in steps])
+        module = [s.value for s in steps if isinstance(s, ast.Assign) and ast.unparse(s.targets[0]) == "module"]
+        self.assertIn("number_gml", [n.id for v in module for n in ast.walk(v) if isinstance(n, ast.Name)])
 
     def test_the_video_ends_in_the_same_frame_everywhere(self):
         # The end of the video must come from the lockstep clock on every machine: never from the runner's own

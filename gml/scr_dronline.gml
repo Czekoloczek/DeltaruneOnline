@@ -1155,6 +1155,9 @@ function dronline_files_seed(_dir)
             }
         }
         file_delete(mark);
+        // left behind, it would make the next start copy again, into a folder that holds the session's progress by then
+        if (file_exists(mark))
+            return "the mark of the first copy can't be deleted: " + game_save_id + mark + ". Close other programs that use it and start again.";
         drnet_log("session files: copied this machine's saves to " + _dir);
     }
     var test = _dir + "write_test.txt";
@@ -1193,7 +1196,11 @@ function dronline_files_copy(_name, _dir, _mark)
             return -1;
     }
     if (there != "")
+    {
         file_delete(to);
+        if (file_exists(to))
+            return -1;      // still the old one: with the new hash in the mark it would count as somebody else's file
+    }
     if (own != "")
     {
         ini_open(_mark);
@@ -1201,7 +1208,8 @@ function dronline_files_copy(_name, _dir, _mark)
         ini_close();
         file_rename(part, to);
     }
-    return (file_exists(to) == (own != "")) ? 1 : -1;
+    var now = file_exists(to) ? md5_file(to) : "";
+    return (now == own) ? 1 : -1;
 }
 
 // Writes a file and an ini key into it, and reads both back.

@@ -233,7 +233,8 @@ save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so
   copy that was interrupted goes on at the next start. The file `dronline_session.seeding` marks it and holds the hash
   of every file the copy made, so a copy whose original changed since is made again, and the folder never mixes two
   states of the saves. A file that somebody put into the folder is never overwritten. Later sessions go on from the
-  folder. If it can't be written, the game says so and starts offline, on the own saves.
+  folder. If it can't be written, or another program holds the old copy of a file or the mark so that they can't be
+  replaced or deleted, the game says so and starts offline, on the own saves. The next start goes on with the copy.
 - The host sends its gameplay settings, its language and short hashes of its seed, saves and key settings in the
   session flags of WELCOME (`dronline_files_flags`). Before the first shared frame a client takes over the settings,
   also in the folder's `keyconfig_mod.ini`, and reads them back: a file that can't be written would bring the old ones
@@ -257,9 +258,10 @@ save folder (`dronline_session_<role>` when a `dronline_<role>.ini` is used), so
 - A player who was a client can host the same co-op game with `saves=session`: the host then plays on the folder too,
   and says so in bit 2, so that the message below names the right source.
 - Still by hand: when the saves differ, the client deletes `dr.ini` and all `filech*` in the folder and copies the
-  host's `dr.ini`, `filech*` and `keyconfig_*.ini` into it (from the host's save folder, or from its `dronline_session`
-  with `saves=session`). The folder is the client's only copy of the co-op progress, so it keeps a copy first when its
-  own is the newer one. Sending the files is the next step (issue #15).
+  host's `dr.ini`, `filech*` and `keyconfig_*.ini` into it (from the host's save folder, or with `saves=session` from
+  the folder that the host's `drnet.log` names in the line `session files: this host plays on its copy in ...`). The
+  folder is the client's only copy of the co-op progress, so it keeps a copy first when its own is the newer one.
+  Sending the files is the next step (issue #15).
 
 Two files change gameplay although they are not saves:
 
