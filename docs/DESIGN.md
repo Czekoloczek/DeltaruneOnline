@@ -683,8 +683,8 @@ even its own player. There are three answers, and each can be turned on or off:
   `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes:
   it rewrites the code as the patcher does before the analysis. Like the patcher it needs every code entry and the
   object parents: `export_code.csx` writes `_export_complete.txt`, with the number of entries, only when nothing
-  failed. `--partial` runs without that, which is then not the patcher's decision. It stops when another build
-  exports into the folder while it reads) and the patcher acts on each.
+  failed. `--partial` runs without that, which is then not the patcher's decision. It stops when a file in
+  the folder changes while it reads, as when another build exports into it) and the patcher acts on each.
   obj_time's own drawing code counts too, except its Post-Draw, where the restore comes first. The analysis also
   reads everything that drawing code runs right away, inside it: the user events it runs (also through
   `with (obj_x)` blocks; `event_user(n)` with a number that is not written out can run any of them, so they all count),

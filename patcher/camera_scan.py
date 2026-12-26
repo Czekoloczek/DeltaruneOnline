@@ -494,10 +494,10 @@ def strip_comments(text):
 
 def declarations(s):
     """The statement as one declaration per name: var a, b = f(1, 2), c = b; gives var a, var b = f(1, 2) and var c = b,
-    in the order they run. Anything else is given back as it is."""
-    d = VAR_DECL.match(s)
-    names = [part.strip() for part in split_top(d.group(1))] if d else ()
-    return ["var " + part for part in names if part] if len(names) > 1 else [s]
+    in the order they run (static ones too). Anything else is given back as it is."""
+    d = DECLARED.match(s)
+    names = [part.strip() for part in split_top(d.group(2))] if d else ()
+    return [d.group(1) + " " + part for part in names if part] if len(names) > 1 else [s]
 
 
 def statements(lines):
@@ -506,7 +506,7 @@ def statements(lines):
     where a parenthesis of the declaration is still open: there such a line belongs to the parameters of a function
     or to the arguments of a call."""
     out = []
-    opened = []     # the declarations that can still go on: [indentation, parentheses left open]
+    opened = []     # the declarations that can still go on: [indentation, parentheses left open, var or static]
     for line in lines:
         s = line.strip()
         ind = len(line) - len(line.lstrip(" "))
@@ -519,12 +519,13 @@ def statements(lines):
             m = AFTER_LITERAL.match(s) if here else None
             opened[-1][1] += s.count("(") - s.count(")")
             if m:
-                parts = declarations("var " + s[m.end():])
+                parts = declarations(opened[-1][2] + s[m.end():])
             elif here and s[0] in "}]":
                 opened.pop()
-        if VAR_KW.match(s):
+        kw = VAR_KW.match(s) or STATIC.match(s)
+        if kw:
             parts = declarations(s)
-            opened.append([ind, s.count("(") - s.count(")")])
+            opened.append([ind, s.count("(") - s.count(")"), kw.group(0)])
         out.append(parts)
     return out
 
@@ -1006,10 +1007,13 @@ class Body:
                     del literals[scope[n - 1]]
                 continue
             literals.pop(scope[n - 1], None)
-            d = VAR_DECL.match(s)
-            if d and NAME.fullmatch(d.group(1)):
+            d = DECLARED.match(s)
+            if d and NAME.fullmatch(d.group(2)):
                 # var left; without a value: later assignments to it set a local variable. Its taint stays as it is.
-                local.add(d.group(1))
+                if d.group(1) == "var":
+                    local.add(d.group(2))
+                else:
+                    statics.add((scope[n - 1], d.group(2)))
                 continue
             static = STATIC.match(s)
             m = match_assign(s[static.end():] if static else s)
@@ -1535,11 +1539,10 @@ def analyze(texts, parents=None):
             # instance_change(obj, true)), the Pre-Create and Create events of instances it creates (creation()), also
             # of copies (instance_copy(true) copies the instance that runs it), and a parent's event through
             # event_inherited(). What they find counts for this object, whose presence is checked in Pre-Draw. An
-            # instance the analysis can't name (a variable, other) could be any object, so its events can't be looked
-            # up: that puts this object on the list, and so does an event it can't name. So does a run of obj_time's
-            # Pre-Draw or Post-Draw: the patcher's calls there would move the view to the own camera or back in the
-            # middle of drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next
-            # step. And so does code that can deactivate obj_time, destroy it or turn it into another object: the
+            # instance or an event that the analysis can't name puts this object on the list. So does a run of
+            # obj_time's Pre-Draw or Post-Draw: the patcher's calls there would move the view to the own camera or back
+            # in the middle of drawing, or after the restore in Post-Draw, so that it stays on the own camera into the
+            # next step. And so does code that can deactivate obj_time, destroy it or turn it into another object: the
             # shared camera comes back in obj_time's Post-Draw (and in its Begin Step where that didn't run), and
             # neither runs then.
             src = entry[len("gml_Object_"):]
@@ -2116,7 +2119,7 @@ def call_pairs(text):
 # a line that starts a function: name = function(...), one given as an argument (scr_x(function() {...})), and
 # function name(...)
 FUNC_OPEN = re.compile(r"\bfunction\b\s*(?:[A-Za-z_]\w*\s*)?\(")
-VAR_DECL = re.compile(r"^var\s+(.*?)\s*;?$")
+DECLARED = re.compile(r"^(var|static)\s+(.*?)\s*;?$")
 # a local variable given no binding by method(): the function in it keeps its own (see local_functions())
 UNBOUND = "<unbound>"
 

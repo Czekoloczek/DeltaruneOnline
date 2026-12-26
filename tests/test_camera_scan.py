@@ -1329,6 +1329,9 @@ class CameraRules(unittest.TestCase):
                 ("static edge = camerax();\n    return edge;", True),
                 ("static edge = floor(camerax() / 40) * 40;\n    return edge;", True),
                 ("static at = 1, edge = camerax();\n    return edge;", True),
+                ("static at = 1, edge = 0;\n    edge = camerax();\n    return edge;", True),
+                ("static at = [\n        1\n    ], edge = 0;\n    edge = camerax();\n    return edge;", True),
+                ("static edge;\n    edge = camerax();\n    return edge;", True),
                 ("static edge = 0;\n    edge = camerax();\n    return edge;", True),
                 ("static edge = 0;\n    if (camerax() > 100)\n        edge++;\n    return edge;", True),
                 ("static edge = [0, 0];\n    edge[1] = camerax();\n    return edge[1];", True),
@@ -1342,6 +1345,8 @@ class CameraRules(unittest.TestCase):
                                       "gml_Object_obj_a_Draw_0": draw})
                 _, _, unsafe = self.rules(texts)
                 self.assertEqual("obj_a" in unsafe, listed, (body, draw))
+                # as the static it is, not as a variable of the drawing object that happens to be used elsewhere
+                self.assertEqual(any("call static" in why for why in unsafe.get("obj_a", ())), listed, (body, draw))
                 self.assertNotIn("obj_b", unsafe)
 
     def test_the_camera_decides_when_a_static_variable_gets_its_value(self):
@@ -1455,39 +1460,61 @@ class CameraRules(unittest.TestCase):
 
     def test_the_cli_reads_one_export(self):
         # another build into the same folder can finish between reading the code and reading the object parents: both
-        # exports are whole then, with as many entries, but the code is the first one's and the parents the second's
+        # exports are whole then, with as many entries, but the code is the first one's and the parents the second's.
+        # Or it has begun already and doesn't finish: then _export_complete.txt is missing all the time.
         spec = importlib.util.spec_from_file_location("scan_camera_draw", self.CLI)
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
-        real = cli.cs.read_parents
-        for again in (False, True):
-            for flags in ([], ["--partial"]):
-                with tempfile.TemporaryDirectory() as tmp:
-                    def write(name, text):
-                        with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+        load, parents = cli.cs.load_folder, cli.cs.read_parents
+        entry, complete = "gml_Object_obj_v_Draw_0.gml", "_export_complete.txt"
+
+        def run(flags, marked=True, before=(), between=()):
+            """What the report prints when these files change (text, or None to delete one) before the code is read,
+            after the listing, or between the code and the object parents; or the reason why it stops."""
+            with tempfile.TemporaryDirectory() as tmp:
+                def write(files, old=False):
+                    for name, text in files:
+                        path = os.path.join(tmp, name)
+                        if text is None:
+                            os.remove(path)
+                            continue
+                        with open(path, "w", encoding="utf-8") as f:
                             f.write(text)
+                        if old:
+                            os.utime(path, (1, 1))      # an export of some time ago
 
-                    def read(path, strict=False):
-                        if again:
-                            os.remove(os.path.join(tmp, "_export_complete.txt"))
-                            write("_object_parents.tsv", "obj_w\tobj_base\n")
-                            write("_export_complete.txt", "1\n")
-                        return real(path, strict)
+                def listed(folder):
+                    names = os.listdir(folder)
+                    write(before)
+                    with mock.patch.object(os, "listdir", lambda _: names):
+                        return load(folder)
 
-                    write("gml_Object_obj_v_Draw_0.gml", "x = camerax();\n")
-                    write("_object_parents.tsv", "obj_v\tobj_base\n")
-                    write("_export_complete.txt", "1\n")
-                    os.utime(os.path.join(tmp, "_export_complete.txt"), (1, 1))     # an export of some time ago
-                    out = io.StringIO()
-                    with mock.patch.object(sys, "argv", ["scan", tmp] + flags), contextlib.redirect_stdout(out), \
-                            mock.patch.object(cli.cs, "read_parents", read):
-                        if again:
-                            with self.assertRaisesRegex(SystemExit, "exported into this folder again"):
-                                cli.main()
-                            self.assertEqual(out.getvalue(), "")
-                        else:
-                            cli.main()
-                            self.assertRegex(out.getvalue(), r"unsafe\s+store\s+1\b")
+                def read(path, strict=False):
+                    write(between)
+                    return parents(path, strict)
+
+                write([(entry, "x = camerax();\n"), ("_object_parents.tsv", "obj_v\tobj_base\n")] +
+                      [(complete, "1\n")] * marked, old=True)
+                out = io.StringIO()
+                with mock.patch.object(sys, "argv", ["scan", tmp] + flags), contextlib.redirect_stdout(out), \
+                        mock.patch.object(cli.cs, "load_folder", listed), \
+                        mock.patch.object(cli.cs, "read_parents", read):
+                    try:
+                        cli.main()
+                    except SystemExit as e:
+                        self.assertEqual(out.getvalue(), "")
+                        return str(e)
+                return out.getvalue()
+
+        report, changed = r"unsafe\s+store\s+1\b", "files in this folder changed"
+        again = [(complete, None), ("_object_parents.tsv", "obj_w\tobj_base\n"), (complete, "1\n")]
+        for flags in ([], ["--partial"]):
+            self.assertRegex(run(flags), report)
+            self.assertIn(changed, run(flags, between=again))
+            self.assertIn(changed, run(flags, before=[(entry, None)]))
+        self.assertRegex(run(["--partial"], marked=False), report)
+        self.assertIn(changed, run(["--partial"], marked=False, between=[(entry, "x = cameray();\n")]))
+        self.assertIn(changed, run(["--partial"], marked=False, between=[("gml_Object_obj_w_Draw_0.gml", "x = 1;\n")]))
 
     def test_the_export_says_that_it_is_complete_only_when_nothing_failed(self):
         with open(os.path.join(os.path.dirname(dp.__file__), "utmt", "export_code.csx"), encoding="utf-8") as f:
