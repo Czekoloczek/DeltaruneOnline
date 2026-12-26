@@ -12,6 +12,9 @@
 mode=off
 ; local player: 1, 2 or 3 (the host is always 1)
 player=1
+; (host) own: play on this PC's own saves. session: play on the co-op copy in the folder dronline_session, as a client
+; always does. For a player who was a client before and now hosts the same co-op game.
+saves=own
 ; shared random seed (all players must use the same one)
 seed=1234
 ; local gamepad index, -1 = first connected
