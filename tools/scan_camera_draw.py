@@ -20,6 +20,7 @@ Like the patcher, it needs every code entry and a readable _object_parents.tsv (
 a parent): when an entry can't be decompiled or the parents can't be written, the patcher stops the build, so this
 stops too. It also stops when the folder can't show that it is whole (an export by an older version, files added or
 removed). --partial analyses such a folder anyway, with what is there; that output is not the patcher's decision.
+When another build exports into the folder while this reads it, this stops in any case.
 The analysis itself is patcher/camera_scan.py (its docstring explains the rules).
 """
 import os
@@ -41,11 +42,22 @@ def check_complete(folder, found):
                          % (count, found, " (.gml files of an earlier export are still there?)" if found > count else ""))
 
 
+def export_id(folder):
+    """What tells one export in this folder from the next (export_code.csx deletes this file first and writes it
+    last), or None without one."""
+    try:
+        st = os.stat(os.path.join(folder, "_export_complete.txt"))
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if len(args) != 1:
         sys.exit(__doc__)
     folder = args[0]
+    before = export_id(folder)
     # as the patcher analyses it: with its own calls in place of the game's (dro_game_restart(), dro_audio_pause(), ...)
     texts = {name: dronline_patch.prepare(name, text)[0] for name, text in cs.load_folder(folder).items()}
     path = os.path.join(folder, "_object_parents.tsv")
@@ -61,6 +73,9 @@ def main():
                      "it), or add --partial for an analysis of what is there." % (type(e).__name__, e))
         partial = "%s: %s" % (type(e).__name__, e)
         parents = cs.read_parents(path)
+    if export_id(folder) != before:
+        sys.exit("The code was exported into this folder again while this was reading it, so what was read can be from "
+                 "both exports. Run this again when that build is done.")
     report, _, _ = cs.analyze(texts, parents)
     fixes, unsafe = cs.decide(report, texts)
     show_all = "--all" in sys.argv

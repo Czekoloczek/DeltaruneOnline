@@ -4,6 +4,7 @@ The GML snippets below are written for these tests and only imitate the shape of
 nothing from the game or the mod is stored here. Run: python3 -m unittest discover -s tests -v
 """
 import contextlib
+import importlib.util
 import io
 import os
 import re
@@ -1288,6 +1289,71 @@ class CameraRules(unittest.TestCase):
         })
         self.assertIn("obj_top", unsafe)
 
+    def test_variable_definitions_of_a_created_instance_count(self):
+        # Pre-Create sets an object's variable definitions before its Create event runs, also the ones it inherits
+        made = {"gml_Object_obj_top_Draw_0": "instance_create_depth(0, 0, 0, obj_mid);",
+                "gml_Object_obj_mid_Create_0": "x = spawn_x;"}
+        for obj in ("obj_mid", "obj_base"):
+            entry = "gml_Object_%s_PreCreate_0" % obj
+            t, _, unsafe = self.rules(dict(made, **{entry: "spawn_x = camerax();"}), {"obj_mid": "obj_base"})
+            self.assertEqual(t[entry], "spawn_x = dro_cam_o(dro_cam_s() ? (camerax()) : 0);")
+            self.assertEqual(dict(unsafe), {})
+            _, _, unsafe = self.rules(dict(made, **{entry: "x = camerax();"}), {"obj_mid": "obj_base"})
+            self.assertIn("obj_top", unsafe)
+            texts = dict(made, **{entry: "spawn_x = 5;\nname = \"a\";"})
+            t, _, unsafe = self.rules(texts, {"obj_mid": "obj_base"})
+            self.assertEqual((t, dict(unsafe)), (texts, {}))
+        # a copy that runs Create runs Pre-Create too
+        for copy, listed in (("true", True), ("false", False)):
+            _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "instance_copy(%s);" % copy,
+                                       "gml_Object_obj_a_PreCreate_0": "x = camerax();"})
+            self.assertEqual("obj_a" in unsafe, listed, copy)
+
+    def test_what_the_engine_reads_itself_counts_without_code_that_reads_it(self):
+        for name in ("gravity_direction", "path_orientation", "path_scale", "path_positionprevious", "path_endaction",
+                     "timeline_speed", "timeline_loop", "phy_rotation", "phy_linear_velocity_x", "room", "room_speed",
+                     "room_persistent", "score", "keyboard_lastkey"):
+            for draw in ("%s = camerax();", "if (camerax() > 100)\n    %s = 1;", "var drawn = camerax();\n%s = drawn;"):
+                _, _, unsafe = self.rules({"gml_Object_obj_a_Create_0": "gravity = 1;",
+                                           "gml_Object_obj_a_Draw_0": draw % name})
+                self.assertIn("obj_a", unsafe, draw % name)
+            t, _, _ = self.rules({"gml_Object_obj_a_Draw_0": "drawn = camerax();\n%s = drawn;" % name})
+            self.assertIn("drawn = dro_cam_o(", t["gml_Object_obj_a_Draw_0"], "it gets the shared camera through drawn")
+            _, _, unsafe = self.rules({"gml_Object_obj_a_Draw_0": "%s = 90;\ndraw_text(camerax(), 0, \"a\");" % name})
+            self.assertEqual(dict(unsafe), {}, name)
+
+    def test_a_static_variable_keeps_the_camera_of_the_first_call(self):
+        # obj_b calls the function in its Step event, which gets what the first call, while obj_a drew, put there
+        step = {"gml_Object_obj_b_Step_0": "x = scr_edge();"}
+        for body, listed in (
+                ("static edge = camerax();\n    return edge;", True),
+                ("static edge = floor(camerax() / 40) * 40;\n    return edge;", True),
+                ("static at = 1, edge = camerax();\n    return edge;", True),
+                ("static edge = 0;\n    edge = camerax();\n    return edge;", True),
+                ("static edge = 0;\n    if (camerax() > 100)\n        edge++;\n    return edge;", True),
+                ("static edge = [0, 0];\n    edge[1] = camerax();\n    return edge[1];", True),
+                ("static edge = \n    {\n        left: camerax()\n    };\n    return edge.left;", True),
+                ("static edge = 5;\n    return edge;", False),
+                ("static edge = \"left\";\n    return edge;", False),
+                ("static edge = function(arg0)\n    {\n        return arg0 + 1;\n    };\n    return edge(1);", False),
+                ("static edge = global.left;\n    return edge;", False)):
+            for draw in ("x = scr_edge();", "draw_text(scr_edge(), 0, \"a\");"):
+                texts = dict(step, **{"gml_GlobalScript_scr_edge": script("scr_edge", "", "    %s\n" % body),
+                                      "gml_Object_obj_a_Draw_0": draw})
+                _, _, unsafe = self.rules(texts)
+                self.assertEqual("obj_a" in unsafe, listed, (body, draw))
+                self.assertNotIn("obj_b", unsafe)
+
+    def test_the_camera_decides_when_a_static_variable_gets_its_value(self):
+        # called first when the camera says so, or with a value from it, the static keeps another value on each machine
+        for body, draw, listed in (("static start = global.time;", "if (camerax() > 100)\n    scr_edge(1);", True),
+                                   ("static start = arg0;", "scr_edge(camerax());", True),
+                                   ("static start = arg0;", "scr_edge(1);", False),
+                                   ("static start = 0;", "if (camerax() > 100)\n    scr_edge(1);", False)):
+            _, _, unsafe = self.rules({"gml_GlobalScript_scr_edge": script("scr_edge", "arg0", "    %s\n" % body),
+                                       "gml_Object_obj_a_Draw_0": draw})
+            self.assertEqual("obj_a" in unsafe, listed, (body, draw))
+
     def test_a_parent_event_run_through_event_inherited_counts(self):
         _, _, unsafe = self.rules({
             "gml_Object_obj_kid_Draw_0": "event_user(0);",
@@ -1386,6 +1452,42 @@ class CameraRules(unittest.TestCase):
             self.assertRegex(out, r"fix\s+store\s+1\b")
             self.assertIn("PARTIAL ANALYSIS", out)
             self.assertIn(says, out)
+
+    def test_the_cli_reads_one_export(self):
+        # another build into the same folder can finish between reading the code and reading the object parents: both
+        # exports are whole then, with as many entries, but the code is the first one's and the parents the second's
+        spec = importlib.util.spec_from_file_location("scan_camera_draw", self.CLI)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        real = cli.cs.read_parents
+        for again in (False, True):
+            for flags in ([], ["--partial"]):
+                with tempfile.TemporaryDirectory() as tmp:
+                    def write(name, text):
+                        with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                            f.write(text)
+
+                    def read(path, strict=False):
+                        if again:
+                            os.remove(os.path.join(tmp, "_export_complete.txt"))
+                            write("_object_parents.tsv", "obj_w\tobj_base\n")
+                            write("_export_complete.txt", "1\n")
+                        return real(path, strict)
+
+                    write("gml_Object_obj_v_Draw_0.gml", "x = camerax();\n")
+                    write("_object_parents.tsv", "obj_v\tobj_base\n")
+                    write("_export_complete.txt", "1\n")
+                    os.utime(os.path.join(tmp, "_export_complete.txt"), (1, 1))     # an export of some time ago
+                    out = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["scan", tmp] + flags), contextlib.redirect_stdout(out), \
+                            mock.patch.object(cli.cs, "read_parents", read):
+                        if again:
+                            with self.assertRaisesRegex(SystemExit, "exported into this folder again"):
+                                cli.main()
+                            self.assertEqual(out.getvalue(), "")
+                        else:
+                            cli.main()
+                            self.assertRegex(out.getvalue(), r"unsafe\s+store\s+1\b")
 
     def test_the_export_says_that_it_is_complete_only_when_nothing_failed(self):
         with open(os.path.join(os.path.dirname(dp.__file__), "utmt", "export_code.csx"), encoding="utf-8") as f:

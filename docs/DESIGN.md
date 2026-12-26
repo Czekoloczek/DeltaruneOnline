@@ -683,7 +683,8 @@ even its own player. There are three answers, and each can be turned on or off:
   `tools/scan_camera_draw.py` prints its decisions for your own decompiled chapter, the same ones the patcher makes:
   it rewrites the code as the patcher does before the analysis. Like the patcher it needs every code entry and the
   object parents: `export_code.csx` writes `_export_complete.txt`, with the number of entries, only when nothing
-  failed. `--partial` runs without that, which is then not the patcher's decision) and the patcher acts on each.
+  failed. `--partial` runs without that, which is then not the patcher's decision. It stops when another build
+  exports into the folder while it reads) and the patcher acts on each.
   obj_time's own drawing code counts too, except its Post-Draw, where the restore comes first. The analysis also
   reads everything that drawing code runs right away, inside it: the user events it runs (also through
   `with (obj_x)` blocks; `event_user(n)` with a number that is not written out can run any of them, so they all count),
@@ -691,8 +692,9 @@ even its own player. There are three answers, and each can be turned on or off:
   number is not written out; a drawing event run that way, other than obj_time's Pre-Draw and Post-Draw (below), is
   that instance's own drawing code, which is read anyway, and the instance exists while it runs), the Destroy and
   Clean Up events of instances it destroys (`instance_change(obj, true)` runs them too, before the instance becomes
-  an `obj`), the Create events of instances it creates (and their parents'), also of a copy (`instance_copy(true)`
-  copies the instance that runs it and runs the copy's Create event), a parent's event run through
+  an `obj`), the Create events of instances it creates (and their parents') and, before those, their Pre-Create
+  events, which set the object's variable definitions, both also of a copy (`instance_copy(true)` copies the
+  instance that runs it and runs the copy's creation events), a parent's event run through
   `event_inherited()`, and so on from each of those (a Create event that creates another instance, say). A script
   runs for the instance it is called for, so one called inside `with (obj_x)` (also where its parentheses go on over
   several lines) runs its user events and `instance_destroy()` for `obj_x`, and one called in the parentheses, as in
@@ -762,7 +764,10 @@ even its own player. There are three answers, and each can be turned on or off:
   condition, and collision events count as logic. A script that returns a value computed from a variable that drawing
   code set from the camera carries that value to its caller, also through the scripts, methods and variables holding
   a function that it calls. Each variable of a declaration is read on its own (`var a = 0, b = camerax();`), and so
-  is what the header of a `for` loop sets; a function made inside other code has local variables of its own. A camera
+  is what the header of a `for` loop sets; a function made inside other code has local variables of its own. A static
+  variable (`static edge = camerax();`) keeps what the first call of its function put there, for whoever calls it
+  later, so one that gets a camera value, or gets its value when the camera decides so, keeps the own camera off (one
+  that starts with a constant or a function is harmless until then). A camera
   value in a struct or an array counts for the variable that gets it, also over several lines. What one round of a
   loop leaves in a local variable is there in the next round, and in a loop that the camera ends (`break`, `exit`,
   `until`) every line runs as often as the camera says, its condition included. What a script does is summed up for

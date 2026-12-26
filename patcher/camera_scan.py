@@ -21,68 +21,56 @@ structure (a write through an accessor such as m[? key], even through a local va
 reads, create, destroy, random, a call, or only drawn (a variable that nothing but drawing code reads, or that the
 logic always sets itself before reading it: harmless). Inheritance counts: a parent's Draw event also runs for its
 children, so the logic of the parent, its ancestors and its descendants can read what it stores. Everything that
-drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is
-what Pre-Draw checks: the user events it runs (also through with (obj_x); event_user(n) with a number that is not
-written out can run any of them), the events it runs through event_perform() (events_run: a drawing event run that
-way is that instance's own drawing code, which is read anyway, but a run of obj_time's Pre-Draw or Post-Draw, HOOKED,
-lists the object: the patcher's calls there would move the view in the middle of drawing), the Destroy and Clean Up
-events of the instances it destroys (instance_change(obj, true) runs them too: destroyed_objects), the Create events
-of the instances it creates (and their parents'), also of a copy (instance_copy(true) copies the instance that runs
-it: copied_objects), a parent's event through event_inherited(), and so on from each of those. A script runs for the
-instance it is called for, so one called inside with (obj_x) runs these for obj_x (also where those parentheses go on
-over several lines: with_scan), and one called in the parentheses, as in with (scr_pick()), for the instance that
-runs the with. What runs for the instances of an object runs for its children's too, each in its own version of the
-event. The object of a new instance is read from its argument (create_targets), also through scripts that pass their
-own parameter on (a chain of them to its end), which are resolved where they are called (unless the script sets that
-parameter itself). An instance the analysis can't name (a variable, also one whose name starts with obj_ where the
-game's code binds that name as a variable, which holds whatever was put into it and not that object: is_object();
-other) could be any object, so its events can't be looked up: that puts the object on the list, and so does an event
-that the analysis can't name. So does code that can deactivate obj_time (instance_deactivate_object() of it, of an
-ancestor or of an instance it can't name, instance_deactivate_all() and the region and layer ones, but not
-instance_deactivate_all(true) that obj_time runs itself: stopped_objects), destroy it or turn it into another object:
-obj_time's Post-Draw puts the shared camera back, and its Begin Step does where that didn't run, and neither runs
-then. A name read as receiver.name counts only where the receiver can be the object (its family, other, a variable or
-an array element). A script that returns a value computed from such a variable carries it to its caller (scripts run
-in the caller's scope); a method (a function kept in a variable) that mentions it counts as one that does, and so does
-a call of either further down or through a variable (returning_scripts). Everything that a call runs further down also
-decides whether the logic sets a variable before it reads it (overwritten_first), and a variable that only drawing code
-reads counts as read by logic where drawing code copies it into one that logic reads (drawn_only). A declaration of
-several variables reads as one per name (statements), and what a for loop's header sets counts too. A function made
-inside other code has local variables of its own (function_scopes). A camera value in a struct or an array counts for
-the variable that gets it, also where it goes on over several lines (Body.read). What a loop's round leaves in a local
-variable is there in the next one, and a loop that the camera ends (break, exit, until) runs its lines and its
-condition as often as the camera says (Body.scan). A script that returns what a state-changing call gives (return
-instance_create(...)) changes state, and a camera value in the arguments of a call that changes state counts also where
-the script stores something of its own (Body.calls). What the scripts do is read again until nothing is added
-(script_info). script_execute(scr_x, ...) reads as scr_x(...), on the same lines, as do script_execute_ext() and
-method_call() (direct_calls), and a call whose arguments go on over several lines is read whole, where it starts
-(statement, joined_statements: also the camera in its arguments). The default values of a function's parameters are the
-first lines of its body, where a call that leaves one out runs them (function_lines), with their strings:
-variable_global_set("menuno", 1) there sets a menu value (signature_defaults).
+drawing code runs right away is read too, and what it finds there counts for the drawing object, whose presence is what
+Pre-Draw checks: the user events it runs (also through with (obj_x); event_user(n) with a number that is not written
+out can run any of them), the events it runs through event_perform() (events_run; a run of obj_time's Pre-Draw or
+Post-Draw, HOOKED, lists the object), the Destroy and Clean Up events of the instances it destroys (destroyed_objects),
+the Pre-Create events (the values of the variable definitions) and the Create events of the instances it creates (and
+their parents'), also of a copy (copied_objects), a parent's event through event_inherited(), and so on from each of
+those. A script runs for the instance it is called for, so one called inside with (obj_x) runs these for obj_x (also
+where those parentheses go on over several lines: with_scan), and one called in the parentheses, as in with
+(scr_pick()), for the instance that runs the with. What runs for the instances of an object runs for its children's
+too, each in its own version of the event. The object of a new instance is read from its argument (create_targets),
+also through scripts that pass their own parameter on (a chain of them to its end), which are resolved where they are
+called (unless the script sets that parameter itself). An instance the analysis can't name (other, a variable, also one
+named obj_... that the game's code binds itself: is_object) could be any object, so its events can't be looked up: that
+puts the object on the list, and so does an event that the analysis can't name. So does code that can deactivate
+obj_time (stopped_objects), destroy it or turn it into another object: its Post-Draw and Begin Step, which put the
+shared camera back, don't run then. A name read as receiver.name counts only where the receiver can be the object (its
+family, other, a variable or an array element). A script or a method that returns a value computed from such a variable
+carries it to its caller (returning_scripts). Everything that a call runs further down also decides whether the logic
+sets a variable before it reads it (overwritten_first), and a variable that only drawing code reads counts as read by
+logic where drawing code copies it into one that logic reads (drawn_only). A declaration of several variables reads as
+one per name (statements), and what a for loop's header sets counts too. A static variable keeps what the first call of
+its function put there, for whoever calls it later, so a camera value in one keeps the own camera off ("call static":
+Body.read). A function made inside other code has local variables of its own (function_scopes). A camera value in a
+struct or an array counts for the variable that gets it, also where it goes on over several lines (Body.read). A loop
+is read with what its rounds leave for the next one, and one that the camera ends runs as often as the camera says
+(Body.scan). A script that returns what a state-changing call gives (return instance_create(...)) changes state, and a
+camera value in the arguments of a call that changes state counts also where the script stores something of its own
+(Body.calls). What the scripts do is read again until nothing is added (script_info). script_execute(scr_x, ...) reads
+as scr_x(...), on the same lines, as do script_execute_ext() and method_call() (direct_calls), and a call whose
+arguments go on over several lines is read whole, where it starts (statement, joined_statements: also the camera in its
+arguments). The default values of a function's parameters are the first lines of its body (function_lines,
+signature_defaults).
 
 A function kept in a variable runs too: a method (f = function() {...}, f = method(inst, function() {...}), and
-function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g
-= f, g = method(inst, f), also through other such variables; g = self.f and g = obj_x.f give that instance's variable
-f, also where a script has that name), called through its variable, also from the scripts and functions it calls, and
-so on. What it makes, destroys and runs counts as above, from the function in the variable that the call reads
-(calls_of: f(), with (obj_x) f() and obj_x.f() read that instance's, other.f() any, and self.f() and obj_x.f() read
-the variable also where a script has that name; a local variable is the code's own, also inside a with-block:
-local_functions; function_defs: the ones that code puts there), run for the instance it is bound to: a method for the
-one whose code made it, wherever it is called from, method(inst, f) for inst (a method or a script), any other
-script, and a function declared by name, for the caller. What a function's lines put into variables goes to the
-variables of the instance it runs for. A call through a variable changes state as the function in it does
-(spawn(camerax()) where spawn = scr_spawn_at: script_info, held; self.spawn(...) also where a script is called spawn:
-fields). Where one reads or moves the camera, that lists the object; for that a method is found by name, whichever
-object defines it. A function passed to a script as an argument (a parameter: a bare arg0, arg1, ... holds what each
-call passes; self.arg0 is the instance's variable), or kept in an array or a struct, is not followed. Where drawing code
+function f() {...} in an instance's code: declared_function), or a script or method given to a variable (g = scr_x, g =
+f, g = method(inst, f), also through other such variables: function_refs), called through its variable, also from the
+scripts and functions it calls, and so on. What it makes, destroys and runs counts as above, from the function in the
+variable that the call reads (calls_of, local_functions), run for the instance it is bound to, whose variables its
+lines set (function_defs). A call through a variable changes state as the function in it does (spawn(camerax()) where
+spawn = scr_spawn_at: script_info, held; self.spawn(...) also where a script is called spawn: fields). Where one reads
+or moves the camera, that lists the object; for that a method is found by name, whichever object defines it. A function
+passed to a script as an argument (a parameter), or kept in an array or a struct, is not followed. Where drawing code
 runs one that script_execute() or method_call() gets from an expression (script_execute(k ? a : b)), or one that a
 parameter holds (arg0(), or f() after f = arg0: function_refs), its object keeps the own camera off: any function could
 run there.
 
-Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard)
-are harmless, but only where the whole condition guarantees it, and not for a value that code running while the game
-draws sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing): by assignment, or through
-variable_global_set and the setters on global, where one that doesn't name the global with a string counts for all.
+Lines under a condition that holds only while the own camera is off (an open menu, a textbox, a battle: menu_guard) are
+harmless, but only where the whole condition guarantees it, and not for a value that code running while the game draws
+sets itself (DRAW_SETS, found by repeating the analysis until it adds nothing), by assignment or by its name
+(global_sets).
 
 camera_rules() then decides, per line and per object (decide(), which tools/scan_camera_draw.py prints too):
 
@@ -148,10 +136,16 @@ BUILTIN_EFFECTS = [
 ]
 BUILTIN_RX = [(k, re.compile(r"\b(?:%s)\s*\(" % rx)) for k, rx in BUILTIN_EFFECTS]
 ANY_EFFECT = re.compile(r"\b(?:%s)\s*\(" % "|".join(rx for _, rx in BUILTIN_EFFECTS))
+# what the engine itself reads, also where no code does: it moves and animates an instance by its built-in variables,
+# and the built-in global ones (room, score, keyboard_lastkey, ...) belong to every object
 POSITION = {"x", "y", "xstart", "ystart", "xprevious", "yprevious", "hspeed", "vspeed", "speed", "direction",
             "gravity", "friction", "image_xscale", "image_yscale", "image_angle", "sprite_index", "mask_index",
             "visible", "depth", "solid", "persistent", "image_index", "image_speed", "path_position", "layer",
-            "alarm", "timeline_index", "timeline_position", "timeline_running", "path_index", "path_speed"}
+            "alarm", "timeline_index", "timeline_position", "timeline_running", "timeline_speed", "timeline_loop",
+            "path_index", "path_speed", "path_positionprevious", "path_scale", "path_orientation", "path_endaction",
+            "gravity_direction", "room", "room_speed", "room_persistent", "room_width", "room_height", "score", "lives",
+            "health", "keyboard_key", "keyboard_lastkey", "keyboard_lastchar", "keyboard_string", "mouse_button",
+            "mouse_lastbutton"}
 ASSIGN_OPS = ("??=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "=")
 NAME = re.compile(r"[A-Za-z_]\w*")
 # an object's name, unless the game's code binds it as a variable (is_object())
@@ -171,6 +165,9 @@ SET_BY_NAME = re.compile(r"\b(variable_global_set|variable_instance_set|variable
 BIND_BY_KEY = re.compile(r"\[\s*\$\s*(@?\"[^\"\n]*\")\s*\](?:\s*(?:\?\?|[-+*/%|&^])?=(?!=)|[ \t]*(?:\+\+|--))")
 BIND_FUNCTION = re.compile(r"\bfunction\b[^(\n]*\(")
 VAR_KW = re.compile(r"var\s+")
+STATIC = re.compile(r"static\s+")
+# what the value of a static variable can hold and still be the same whenever its function is called first
+CONSTANT = re.compile(r"\bfunction\b.*|\b(?:true|false|undefined)\b")
 # the rest of a declaration after a value over several lines: var a = {...}, b = f();
 AFTER_LITERAL = re.compile(r"[}\]]\s*,\s*(?=[A-Za-z_]\w*\s*(?:=(?!=)|,|;|$))")
 # an accessor writes into a data structure, or through a reference to an array or a struct: never into the variable
@@ -197,7 +194,7 @@ ESCAPE = re.compile(
     r"|^\s*(?:%s)\s*(?:=|\+=|-=|\*=|/=)(?!=)"
     r"|^\s*[A-Za-z_]\w*(?:\s*\[[^;]*?\])?\.\w+(?:\s*\[[^;]*?\])?\s*(?:=|\+=|-=|\*=|/=|%%=|\|=|&=|\^=)(?!=)"
     r"|(?:\+\+|--)\s*(?:global\.|[A-Za-z_]\w*\.)|(?:global\.\w+|[A-Za-z_]\w*\.\w+)\s*(?:\+\+|--)"
-    % "|".join(sorted(POSITION)), re.M)
+    % "|".join(sorted(POSITION) + [r"phy_\w+"]), re.M)
 # checks that hold only while the own camera is off (it moves only while the players walk freely: no menu, textbox,
 # cutscene or battle): an open Dark World menu, global.interact other than 0, a battle. menu_guard() accepts a
 # condition that is one of these on its own or joined to others by && only.
@@ -882,6 +879,7 @@ class Body:
         withs = []               # open with-blocks (indent): their assignments write other instances
         # scope -> (indent, what a camera value in it does) while inside a struct or an array over several lines
         literals = {}
+        statics = set()          # (scope, name) of the static variables
         for n, line, s in [(n, line, s) for n, (line, parts) in enumerate(zip(self.lines, statements(self.lines)), 1)
                            for s in parts]:
             if not s:
@@ -1013,7 +1011,8 @@ class Body:
                 # var left; without a value: later assignments to it set a local variable. Its taint stays as it is.
                 local.add(d.group(1))
                 continue
-            m = match_assign(s)
+            static = STATIC.match(s)
+            m = match_assign(s[static.end():] if static else s)
             step = None if m else match_step(s)     # its value stays its own: only the target or a branch counts
             m, call = m or step, ""
             if not m and (")." in s or ")[" in s):
@@ -1038,7 +1037,11 @@ class Body:
                     self.calls(n, s, call, tainted, under)
                 if CALL.search(tail):
                     self.calls(n, s, ACCESSOR.sub("[", tail), tainted, under)
-                if (m.group("var") or (base in local and not field)) and not accessor:
+                if static:
+                    statics.add((scope[n - 1], base))
+                    if not opens and not NAME.search(CONSTANT.sub("", rhs)):
+                        continue
+                elif (m.group("var") or (base in local and not field)) and not accessor:
                     local.add(base)
                     if opens:
                         literals[scope[n - 1]] = (ind, base)
@@ -1053,6 +1056,8 @@ class Body:
                 if (cam or tgt or under) and not field and not accessor and not withs:
                     self.cam_vars.add(base)
                 target = lhs if not withs or field or lhs.startswith("global.") else "other." + lhs
+                if (scope[n - 1], base) in statics and not field and not accessor:
+                    target = "call static"      # kept for whoever calls the function later
                 if opens:
                     literals[scope[n - 1]] = (ind, ("store", n, target, s, "", False))
                 if cam or tgt or under:
@@ -1200,7 +1205,7 @@ def var_escapes(seeds, bodies, info, dotted, grown=None, scripts=None):
                     continue
                 base = _base(target)
                 if target.startswith(("global.", "call ")) or target in ("create", "destroy", "random", "camera") \
-                        or writes_field(target) or ACCESSOR.search(target) or base in POSITION:
+                        or writes_field(target) or ACCESSOR.search(target) or engine_reads(base):
                     return True
                 if base not in names:
                     names.add(base)
@@ -1470,6 +1475,12 @@ def analyze(texts, parents=None):
             o = parents.get(o)
         return out
 
+    def creation(o):
+        """The entries that make an instance of o: Pre-Create (the values of the object's variable definitions, set
+        before Create runs) and Create, its own and its ancestors'."""
+        return [e for ev in ("PreCreate_0", "Create_0") for e in ("gml_Object_%s_%s" % (c, ev) for c in chain_of(o))
+                if e in texts]
+
     def event_entry(o, ev):
         """The entry that runs event `ev` for an instance of o: its own, or the nearest ancestor's."""
         return next((e for e in ("gml_Object_%s_%s" % (c, ev) for c in chain_of(o)) if e in texts), None)
@@ -1521,16 +1532,16 @@ def analyze(texts, parents=None):
             # what this drawing code runs right away, inside it, and so on (also through the scripts and the functions
             # kept in variables that it calls): the events it runs (event_user(), event_perform(); also through
             # with (obj_x)), the Destroy and Clean Up events of instances it destroys (also of one that changes with
-            # instance_change(obj, true)), the Create events of instances it creates (and their parents'), also of
-            # copies (instance_copy(true) copies the instance that runs it), and a parent's event through
-            # event_inherited(). What runs for the instances of an object runs for its children's instances too.
-            # What they find counts for this object, whose presence is checked in Pre-Draw. An instance the analysis
-            # can't name (a variable, other) could be any object, so its events can't be looked up: that puts this
-            # object on the list, and so does an event it can't name. So does a run of obj_time's Pre-Draw or
-            # Post-Draw: the patcher's calls there would move the view to the own camera or back in the middle of
-            # drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next step. And
-            # so does code that can deactivate obj_time, destroy it or turn it into another object: the shared camera
-            # comes back in obj_time's Post-Draw (and in its Begin Step where that didn't run), and neither runs then.
+            # instance_change(obj, true)), the Pre-Create and Create events of instances it creates (creation()), also
+            # of copies (instance_copy(true) copies the instance that runs it), and a parent's event through
+            # event_inherited(). What they find counts for this object, whose presence is checked in Pre-Draw. An
+            # instance the analysis can't name (a variable, other) could be any object, so its events can't be looked
+            # up: that puts this object on the list, and so does an event it can't name. So does a run of obj_time's
+            # Pre-Draw or Post-Draw: the patcher's calls there would move the view to the own camera or back in the
+            # middle of drawing, or after the restore in Post-Draw, so that it stays on the own camera into the next
+            # step. And so does code that can deactivate obj_time, destroy it or turn it into another object: the
+            # shared camera comes back in obj_time's Post-Draw (and in its Begin Step where that didn't run), and
+            # neither runs then.
             src = entry[len("gml_Object_"):]
             made_all, activated_all = set(), set()
             todo, seen = [(entry, obj)], {(entry, obj)}
@@ -1585,9 +1596,8 @@ def analyze(texts, parents=None):
                         unknown[(obj, UNNAMED)].append(("store", "create", "an instance of an object (%s)" % cur))
                         continue
                     made_all.add(made)
-                    for c in chain_of(made):
-                        add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
-                            "created from", made)
+                    for e in creation(made):
+                        add(e, "created from", made)
                 for target, create in sorted(copied, key=str):
                     if target == "?":
                         unknown[(obj, UNNAMED)].append(("store", "create", "a copy of an instance (%s)" % cur))
@@ -1595,9 +1605,8 @@ def analyze(texts, parents=None):
                     # a copy of an instance of target (or of owner): its object, or a child's
                     for o in below(target or owner):
                         made_all.add(o)
-                        for c in chain_of(o) if create else ():
-                            add("gml_Object_%s_Create_0" % c if "gml_Object_%s_Create_0" % c in texts else None,
-                                "copied from", o)
+                        for e in creation(o) if create else ():
+                            add(e, "copied from", o)
                 mc = OBJ_EVENT.match(cur)
                 if cur != entry and mc and INHERITED.search(reach_of(cur)):
                     parent = parents.get(mc.group("obj"))
@@ -2544,6 +2553,11 @@ def _base(target):
     return re.split(r"[\s\[.]", target, 1)[0]
 
 
+def engine_reads(name):
+    """Whether the engine reads this variable itself (POSITION, and the physics ones)."""
+    return name in POSITION or name.startswith("phy_")
+
+
 def classify(target, logic, dotted):
     if target in ("create", "destroy", "random", "exit", "camera") or target.startswith("call "):
         return target
@@ -2554,7 +2568,7 @@ def classify(target, logic, dotted):
     if ACCESSOR.search(target):
         return "data structure"
     base = _base(target)
-    if base in POSITION:
+    if engine_reads(base):
         return "position"
     if base in logic or base in dotted:
         return "read by logic"
