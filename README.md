@@ -51,8 +51,11 @@ Every player runs the game on their own PC, and the games stay in sync by exchan
    an online two-player battle). A press on the FIGHT timing bar counts where you saw the bolt. Next: your
    character in the overworld.
 7. **Online-only quality of life** (planned):
-   - **shared camera that splits when players drift apart**: one camera while everyone is close, split
-     screen once a player walks too far away.
+   - **players off screen**: an arrow at the screen edge points to every character you can't see, your own
+     included (`arrows=1`, the default); optionally players 2 and 3 can't walk off the screen (`leash=1`, set by
+     the host); optionally your screen follows your own character when it walks away from the others
+     (`camera=own`), wherever the patcher can show that this cannot change the game (docs/DESIGN.md, "Players off
+     screen"). Tried with two copies of the game on one PC.
 8. **Session start**: a client plays on a copy of its saves and never writes to its own; the host's mod settings
    (`keyconfig_mod.ini`) apply to everybody, and different saves or another language are found before the game starts
    (done). Next: send the host's saves automatically; for now they are copied into `dronline_session` by hand.
